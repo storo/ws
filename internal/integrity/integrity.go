@@ -3,6 +3,9 @@
 package integrity
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -116,10 +119,20 @@ func UncommittedConfig(root string) ([]string, error) {
 	return out, nil
 }
 
-// Hidden records claims moved out of the workspace while a judge runs.
-type Hidden struct {
-	Dir     string   `json:"dir"`
-	Entries []string `json:"entries"` // workspace-relative paths that were moved
+// While a judge works, earlier claims (verdicts, evidence, packets, hook state) are encrypted
+// with a fresh random key into .ws/hidden-*/ and the plaintext is removed. A judge that greps,
+// finds or cats its way around the workspace or /tmp only sees ciphertext. The key lives in
+// .ws/hidden.json (off-limits to the judge) so an interrupted run can always be restored.
+
+type hiddenState struct {
+	Dir string `json:"dir"` // workspace-relative
+	Key string `json:"key"` // hex AES-256 key
+}
+
+type hiddenEntry struct {
+	Rel  string      `json:"rel"`
+	Blob string      `json:"blob"`
+	Mode fs.FileMode `json:"mode"`
 }
 
 func hiddenFile(root string) string { return filepath.Join(root, ".ws", "hidden.json") }
@@ -144,44 +157,108 @@ func claimPaths(root string) []string {
 	return out
 }
 
-// Hide moves every earlier claim outside the workspace and returns a function that restores
-// them. If the process dies, the next ws command restores them (see Restore).
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func seal(aead cipher.AEAD, plain []byte) ([]byte, error) {
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return aead.Seal(nonce, nonce, plain, nil), nil
+}
+
+func open(aead cipher.AEAD, data []byte) ([]byte, error) {
+	if len(data) < aead.NonceSize() {
+		return nil, errors.New("blob truncado")
+	}
+	return aead.Open(nil, data[:aead.NonceSize()], data[aead.NonceSize():], nil)
+}
+
+// Hide encrypts every earlier claim and removes the plaintext. The returned function restores
+// them; if the process dies first, the next ws command restores them (see Restore).
 func Hide(root string) (func() error, error) {
 	if err := Restore(root); err != nil {
 		return nil, err
 	}
-	paths := claimPaths(root)
-	tmp, err := os.MkdirTemp("", "wsh-")
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	aead, err := newGCM(key)
 	if err != nil {
 		return nil, err
 	}
-	h := Hidden{Dir: tmp}
-	if err := os.MkdirAll(filepath.Dir(hiddenFile(root)), 0o755); err != nil {
+	suffix := make([]byte, 6)
+	rand.Read(suffix)
+	relDir := ".ws/hidden-" + hex.EncodeToString(suffix)
+	dir := filepath.Join(root, filepath.FromSlash(relDir))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	save := func() error {
-		b, _ := json.MarshalIndent(h, "", "  ")
-		return os.WriteFile(hiddenFile(root), b, 0o600)
-	}
-	if err := save(); err != nil {
-		return nil, err
-	}
-	for _, rel := range paths {
-		if err := move(filepath.Join(root, filepath.FromSlash(rel)), filepath.Join(tmp, filepath.FromSlash(rel))); err != nil {
-			_ = save()
-			_ = Restore(root)
-			return nil, fmt.Errorf("no se pudo ocultar %s al juez: %w", rel, err)
+	paths := claimPaths(root)
+	var index []hiddenEntry
+	n := 0
+	for _, claim := range paths {
+		err := filepath.WalkDir(filepath.Join(root, filepath.FromSlash(claim)), func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !d.Type().IsRegular() {
+				return err
+			}
+			plain, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			blob, err := seal(aead, plain)
+			if err != nil {
+				return err
+			}
+			n++
+			name := fmt.Sprintf("%06d.bin", n)
+			if err := os.WriteFile(filepath.Join(dir, name), blob, 0o600); err != nil {
+				return err
+			}
+			info, _ := d.Info()
+			rel, _ := filepath.Rel(root, p)
+			index = append(index, hiddenEntry{Rel: filepath.ToSlash(rel), Blob: name, Mode: info.Mode().Perm()})
+			return nil
+		})
+		if err != nil {
+			os.RemoveAll(dir)
+			return nil, fmt.Errorf("no se pudo cifrar %s para ocultarlo al juez: %w", claim, err)
 		}
-		h.Entries = append(h.Entries, rel)
-		if err := save(); err != nil {
+	}
+	idx, _ := json.Marshal(index)
+	blob, err := seal(aead, idx)
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.bin"), blob, 0o600); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	st, _ := json.Marshal(hiddenState{Dir: relDir, Key: hex.EncodeToString(key)})
+	if err := os.WriteFile(hiddenFile(root), st, 0o600); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	// Only now, with everything recoverable, remove the plaintext.
+	for _, claim := range paths {
+		if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(claim))); err != nil {
 			_ = Restore(root)
-			return nil, err
+			return nil, fmt.Errorf("no se pudo ocultar %s al juez: %w", claim, err)
 		}
 	}
 	return func() error { return Restore(root) }, nil
 }
 
-// Restore brings back claims hidden by an interrupted Hide. It is a no-op when nothing is hidden.
+// Restore decrypts claims hidden by Hide (also after a crash). Files recreated while hidden
+// are kept: newer content wins. It is a no-op when nothing is hidden.
 func Restore(root string) error {
 	raw, err := os.ReadFile(hiddenFile(root))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -190,92 +267,59 @@ func Restore(root string) error {
 	if err != nil {
 		return err
 	}
-	var h Hidden
-	if err := json.Unmarshal(raw, &h); err != nil {
+	var st hiddenState
+	if err := json.Unmarshal(raw, &st); err != nil {
 		return fmt.Errorf("%s corrupto: %w", hiddenFile(root), err)
 	}
+	key, err := hex.DecodeString(st.Key)
+	if err != nil {
+		return fmt.Errorf("%s: clave inválida", hiddenFile(root))
+	}
+	aead, err := newGCM(key)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(root, filepath.FromSlash(st.Dir))
+	idxBlob, err := os.ReadFile(filepath.Join(dir, "index.bin"))
+	if err != nil {
+		return fmt.Errorf("no se pudo restaurar lo ocultado al juez (%s): %w", dir, err)
+	}
+	idxPlain, err := open(aead, idxBlob)
+	if err != nil {
+		return fmt.Errorf("índice de %s ilegible: %w", dir, err)
+	}
+	var index []hiddenEntry
+	if err := json.Unmarshal(idxPlain, &index); err != nil {
+		return err
+	}
 	var failed []string
-	for _, rel := range h.Entries {
-		src := filepath.Join(h.Dir, filepath.FromSlash(rel))
-		dst := filepath.Join(root, filepath.FromSlash(rel))
-		if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
+	for _, e := range index {
+		dst := filepath.Join(root, filepath.FromSlash(e.Rel))
 		if _, err := os.Stat(dst); err == nil {
-			// Something recreated the path while hidden (e.g. a new round): merge the old content back.
-			if err := mergeInto(src, dst); err != nil {
-				failed = append(failed, rel+": "+err.Error())
-			}
 			continue
 		}
-		if err := move(src, dst); err != nil {
-			failed = append(failed, rel+": "+err.Error())
+		blob, err := os.ReadFile(filepath.Join(dir, e.Blob))
+		if err == nil {
+			var plain []byte
+			if plain, err = open(aead, blob); err == nil {
+				if err = os.MkdirAll(filepath.Dir(dst), 0o755); err == nil {
+					mode := e.Mode
+					if mode == 0 {
+						mode = 0o644
+					}
+					err = os.WriteFile(dst, plain, mode)
+				}
+			}
+		}
+		if err != nil {
+			failed = append(failed, e.Rel+": "+err.Error())
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("no se pudo restaurar lo ocultado al juez (copia en %s): %s", h.Dir, strings.Join(failed, "; "))
+		return fmt.Errorf("no se pudo restaurar lo ocultado al juez (copia cifrada en %s): %s", dir, strings.Join(failed, "; "))
 	}
-	os.RemoveAll(h.Dir)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
 	return os.Remove(hiddenFile(root))
-}
-
-func move(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	if err := copyTree(src, dst); err != nil {
-		return err
-	}
-	return os.RemoveAll(src)
-}
-
-func mergeInto(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		target := filepath.Join(dst, rel)
-		if _, err := os.Stat(target); err == nil {
-			return nil // newer content wins
-		}
-		return copyFile(p, target)
-	})
-}
-
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		return copyFile(p, target)
-	})
-}
-
-func copyFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }

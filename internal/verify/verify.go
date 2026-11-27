@@ -421,8 +421,10 @@ func startServer(line, dir string, env map[string]string, logPath string) (*serv
 		}
 		stopped = true
 		run.KillTree(c)
+		reaped := false
 		select {
 		case <-s.done:
+			reaped = true
 		case <-time.After(5 * time.Second):
 		}
 		// The shell may exit before its children (e.g. `go run` and the binary it built):
@@ -438,9 +440,11 @@ func startServer(line, dir string, env map[string]string, logPath string) (*serv
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
-		select {
-		case <-s.done:
-		case <-time.After(2 * time.Second):
+		if !reaped {
+			select {
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+			}
 		}
 	}
 	return s, nil

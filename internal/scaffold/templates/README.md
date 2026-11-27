@@ -12,7 +12,8 @@ claude                       # trabaja; los hooks aplican reglas y no dejan term
 ws initiative commit <id>
 ws verify <id>               # evidencia runtime (Playwright + CDP para web)
 ws judge run <id>            # juez ciego en proceso nuevo
-ws gate <id> && ws ship <id> --auto-merge
+ws gate <id>                 # diagnóstico
+ws ship <id> --auto-merge    # (humano) re-verifica, juez nuevo, publica evidencia y abre PRs
 ```
 
-Requisitos: Go ≥1.22, git, `gh` autenticado (para `ship`), Claude Code (`claude`), Node 22 + `cd verify && npm install && npx playwright install chromium` para verificación web.
+Requisitos: Go ≥1.22, git, `gh` autenticado (para `ship`), Claude Code (`claude`), Node 22 + `cd verify && npm ci && npx playwright install chromium` para verificación web.

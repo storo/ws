@@ -9,7 +9,8 @@
       "Bash(gh pr create:*)",
       "Bash(ws ship:*)",
       "Bash(ws loop:*)",
-      "Bash(ws judge record:*)"
+      "Bash(ws initiative lock:*)",
+      "Bash(ws initiative reopen:*)"
     ]
   },
   "hooks": {

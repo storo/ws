@@ -43,7 +43,7 @@ jobs:
         run: |
           go install "$WS_MODULE"
           npm install -g @anthropic-ai/claude-code
-          if [ -f verify/package.json ]; then (cd verify && npm install && npx playwright install --with-deps chromium); fi
+          if [ -f verify/package.json ]; then (cd verify && npm ci && npx playwright install --with-deps chromium); fi
       - name: Configurar git
         env:
           GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}

@@ -5,7 +5,7 @@
 // errors, failed requests and Chrome DevTools Protocol performance metrics.
 //
 // Env provided by ws: WS_BASE_URL, WS_FEATURE_MAP (JSON), WS_EVIDENCE_DIR, WS_PROJECT.
-// Setup once: `cd verify && npm install && npx playwright install chromium`.
+// Setup once: `cd verify && npm ci && npx playwright install chromium`.
 //
 // Feature step vocabulary (features.yaml):
 //   - goto: /path

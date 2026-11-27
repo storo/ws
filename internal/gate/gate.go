@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/storo/ws/internal/check"
 	"github.com/storo/ws/internal/gitx"
@@ -21,11 +22,33 @@ import (
 	"github.com/storo/ws/internal/verify"
 )
 
-// Evaluate returns every reason the initiative cannot merge. Empty means the gate is open.
+// Evaluate returns every reason the initiative cannot merge given the evidence and verdict
+// currently recorded. Empty means the gate is open. `ws ship` does not trust those records:
+// it re-verifies and re-judges in its own process before calling this.
 func Evaluate(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []string {
+	problems := Preconditions(m, in)
+	add := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
+	for _, name := range in.Scope(m) {
+		p, _ := m.Project(name)
+		if p.Verify == nil || !gitx.IsRepo(m.Dir(p)) {
+			continue
+		}
+		if err := verify.Validate(m, in, p); err != nil {
+			add("%s: %v", name, err)
+		}
+	}
+	if err := judge.CurrentPass(m, in); err != nil {
+		add("%v", err)
+	}
+	return problems
+}
+
+// Preconditions are the deterministic, re-computed parts of the gate: locked requirement,
+// branches, clean trees, committed configuration, rules, static checks and acceptance commands.
+func Preconditions(m *manifest.Manifest, in *initiative.Initiative) []string {
 	var problems []string
 	add := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
-	if err := in.RequirementIsFilled(); err != nil {
+	if err := in.CheckRequirement(); err != nil {
 		add("%v", err)
 	}
 	if in.Status == initiative.StatusNeedsHuman {
@@ -52,6 +75,9 @@ func Evaluate(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []
 		if own[name] && br != in.Branch {
 			add("%s: está en la rama %q y debe estar en %q (ws initiative start %s)", name, br, in.Branch, in.ID)
 		}
+		if !own[name] && br != p.Branch {
+			add("%s (dependiente): está en la rama %q y debe estar en su rama base %q para verificar la iniciativa contra lo que se va a mergear", name, br, p.Branch)
+		}
 		if dirty, _ := gitx.Dirty(dir); dirty {
 			add("%s: hay cambios sin commitear; lo que se juzga y verifica debe ser exactamente lo que se mergea", name)
 		}
@@ -75,18 +101,6 @@ func Evaluate(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []
 	if !rep.OK {
 		add("ws check falla:\n%s", indent(rep.Text()))
 	}
-	for _, name := range scope {
-		p, _ := m.Project(name)
-		if p.Verify == nil || !gitx.IsRepo(m.Dir(p)) {
-			continue
-		}
-		if err := verify.Validate(m, in, p); err != nil {
-			add("%s: %v", name, err)
-		}
-	}
-	if err := judge.CurrentPass(m, in); err != nil {
-		add("%v", err)
-	}
 	return problems
 }
 
@@ -97,12 +111,53 @@ func indent(s string) string {
 type ShipOptions struct {
 	AutoMerge bool
 	DryRun    bool
+	// JudgeCommand and JudgeTimeout run the fresh blind judge ship requires.
+	JudgeCommand string
+	JudgeTimeout time.Duration
+	// VerifiedAndJudgedInProcess is set only by `ws loop`, which has just verified and judged
+	// in this same process; every other caller re-verifies and re-judges here.
+	VerifiedAndJudgedInProcess bool
 }
 
 // Ship opens one PR per changed project (dependencies first) and optionally enables auto-merge.
+// Recorded evidence and verdicts are files an agent with a shell could forge, so ship trusts
+// neither: it re-runs the deterministic layers, re-verifies and runs a fresh blind judge in its
+// own process. The PASS that merges is always produced by the process that merges.
 func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io.Writer) error {
-	if problems := Evaluate(m, in, out); len(problems) > 0 {
+	if problems := Preconditions(m, in); len(problems) > 0 {
 		return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	if o.DryRun {
+		fmt.Fprintln(out, "(dry-run) ship re-verificaría (ws verify) y lanzaría un juez ciego nuevo antes de abrir PRs")
+	} else if !o.VerifiedAndJudgedInProcess {
+		fmt.Fprintln(out, "· ship: re-verificando en este proceso (no se confía en evidencia registrada)")
+		evs, err := verify.Run(m, in, nil, out)
+		if err != nil {
+			return err
+		}
+		for _, ev := range evs {
+			if !ev.OK {
+				return fmt.Errorf("gate cerrado: la verificación de %s falla:\n  - %s", ev.Project, strings.Join(ev.Problems, "\n  - "))
+			}
+		}
+		if strings.TrimSpace(o.JudgeCommand) == "" {
+			return fmt.Errorf("ws.yaml: falta agent.judge; ship necesita un juez ciego nuevo")
+		}
+		fmt.Fprintln(out, "· ship: juez ciego nuevo en este proceso (no se confía en veredictos registrados)")
+		v, err := judge.Run(m, in, o.JudgeCommand, o.JudgeTimeout, out)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "  VERDICT: %s (ronda %d)\n", v.Verdict, v.Round)
+		if v.Verdict != judge.PASS {
+			return fmt.Errorf("gate cerrado: el juez ciego de ship dio FAIL (ronda %d): %s", v.Round, v.File)
+		}
+	}
+	if problems := Evaluate(m, in, out); len(problems) > 0 {
+		if !o.DryRun {
+			return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
+		}
+		fmt.Fprintf(out, "(dry-run) con la evidencia/veredicto registrados hoy el gate estaría cerrado; ship los regenera:\n  - %s\n", strings.Join(problems, "\n  - "))
 	}
 	pub, err := publishEvidence(m, in, o.DryRun, out)
 	if err != nil {
@@ -179,7 +234,32 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 		return nil
 	}
 	in.Status = initiative.StatusShipped
-	return in.Save()
+	if err := in.Save(); err != nil {
+		return err
+	}
+	return recordShipped(m, in, out)
+}
+
+// recordShipped commits the final initiative state (status and PR URLs) to the meta-repo.
+func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) error {
+	relDir := "initiatives/" + in.ID
+	gitm := func(args ...string) run.Result { return run.Exec(run.Opts{Dir: m.Root}, "git", args...) }
+	if r := gitm("add", "--", relDir); !r.OK() {
+		return fmt.Errorf("meta-repo: git add %s: %s", relDir, strings.TrimSpace(r.Output))
+	}
+	if r := gitm("diff", "--cached", "--quiet", "--", relDir); r.ExitCode != 1 {
+		return nil
+	}
+	if r := gitm("commit", "-m", fmt.Sprintf("ws(%s): shipped", in.ID), "--", relDir); !r.OK() {
+		return fmt.Errorf("meta-repo: commit del estado shipped: %s", strings.TrimSpace(r.Output))
+	}
+	if r := gitm("remote", "get-url", "origin"); r.OK() {
+		if r := gitm("push", "origin", "HEAD"); !r.OK() {
+			return fmt.Errorf("meta-repo: push del estado shipped: %s", strings.TrimSpace(r.Output))
+		}
+	}
+	fmt.Fprintln(out, "✓ estado shipped y URLs de PR registrados en el meta-repo")
+	return nil
 }
 
 // published tells the PR body where reviewers can open the evidence.

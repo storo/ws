@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,15 @@ func TestHideRestoreAndCrashRecovery(t *testing.T) {
 			t.Errorf("%s still visible while hidden", rel)
 		}
 	}
+	// No plaintext claim may remain anywhere under the workspace (grep -r would find it).
+	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			if b, _ := os.ReadFile(p); strings.Contains(string(b), "VERDICT: FAIL") {
+				t.Errorf("plaintext verdict readable while hidden: %s", p)
+			}
+		}
+		return nil
+	})
 	for _, rel := range []string{"initiatives/a/requirement.md", ".ws/judge-evidence/a/x.txt"} {
 		if !exists(filepath.Join(root, rel)) {
 			t.Errorf("%s must stay visible", rel)

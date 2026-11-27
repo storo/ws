@@ -12,6 +12,6 @@ Meta-repo que orquesta varios proyectos (`projects/*`, cada uno con su repo). La
 ## Prohibido
 
 - Editar reglas existentes, `ws.yaml`, `verify/`, `.claude/`, verdicts o evidencia (los hooks lo bloquean, también vía Bash, y el gate exige que la configuración protegida esté commiteada y sin cambios).
-- `ws judge record`, `ws ship`, `ws loop`, `git commit/push`: los ejecuta el humano o el outer loop, nunca un agente.
+- `ws ship`, `ws loop`, `ws initiative lock|reopen`, `git commit/push`: los ejecuta el humano o el outer loop, nunca un agente. Para commitear el trabajo de una iniciativa usa `ws initiative commit <id>` cuando el humano lo pida.
 - Comentarios que justifican un atajo. Si algo necesita explicación, es una regla o un cambio de API.
 - Copiar un patrón solo porque ya existe en el código: si viola una regla, arréglalo también.

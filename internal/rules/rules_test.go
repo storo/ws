@@ -26,6 +26,11 @@ func TestGlobMatch(t *testing.T) {
 		{"a?c.go", "abc.go", true},
 		{"a?c.go", "a/c.go", false},
 		{"ñandú/*.go", "ñandú/x.go", true},
+		{"/AGENTS.md", "AGENTS.md", true},
+		{"/AGENTS.md", "projects/api/AGENTS.md", false},
+		{"AGENTS.md", "projects/api/AGENTS.md", true},
+		{"/rules/**", "rules/a.yaml", true},
+		{"/rules/**", "projects/api/internal/rules/a.go", false},
 	}
 	for _, c := range cases {
 		if got := GlobMatch(c.pattern, c.path); got != c.want {

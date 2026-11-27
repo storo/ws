@@ -50,30 +50,35 @@ func ReadInput(r io.Reader) (*Input, error) {
 }
 
 // DefaultProtected are workspace paths agents must not edit: the checks themselves,
-// the verifier, the agent configuration, the manifest and everything that records verification.
+// the verifier, the agent configuration, the manifest, the requirement an initiative is judged
+// against and everything that records verification.
 var DefaultProtected = append(append([]string{}, manifest.ProtectedConfig...),
-	".ws/**",
-	"initiatives/*/verdicts/**",
-	"initiatives/*/evidence/**",
-	"initiatives/*/initiative.yaml",
+	"/.ws/**",
+	"/initiatives/*/verdicts/**",
+	"/initiatives/*/evidence/**",
+	"/initiatives/*/initiative.yaml",
+	"/initiatives/*/requirement.md",
 )
 
-// protectedTokens are path fragments that, combined with a mutating shell verb, mark a Bash
-// command as an attempt to modify protected files. Best effort: the gate re-checks that the
-// protected configuration is committed and unmodified, and verdicts/evidence are bound to hashes.
-var protectedTokens = []string{"ws.yaml", "rules/", "rules\\", ".claude", "verify/", "verify\\", ".github", ".ws/", ".ws\\",
-	"verdicts", "/evidence", "\\evidence", "initiative.yaml", "requirement.md", "agents.md", "claude.md"}
+// judgeHidden are paths a judge must not touch: other people's claims about the work.
+var judgeHidden = []string{"/.ws", "/.ws/**", "/initiatives/*/verdicts", "/initiatives/*/verdicts/**", "/initiatives/*/evidence", "/initiatives/*/evidence/**"}
 
-var mutatingRe = regexp.MustCompile(`(?i)(\brm\b|\bmv\b|\bcp\b|\bsed\b[^|;&]*\s-i|\btee\b|>|\btruncate\b|\bchmod\b|\bln\b|\bdd\b|\binstall\b|` +
+var mutatingRe = regexp.MustCompile(`(?i)(\brm\b|\bmv\b|\bcp\b|\bsed\b[^|;&]*\s-i|\btee\b|\btruncate\b|\bchmod\b|\bln\b|\bdd\b|\binstall\b|\btouch\b|\bunlink\b|` +
 	`\bgit\s+(checkout|restore|reset|rm|mv|stash|commit|add|clean|apply|am|cherry-pick|revert|merge|rebase|pull)\b|` +
 	`\bperl\b|\bpython[0-9.]*\b|\bnode\b|\bruby\b|\bgo\s+run\b|\bawk\b[^|;&]*-i|` +
 	`set-content|out-file|add-content|remove-item|move-item|copy-item|new-item|\bdel\b|\berase\b|\bren\b|\bmove\b|\bcopy\b)`)
 
-// privilegedRe are ws commands that certify or ship work. Only a human or the outer loop
-// (`ws loop`, outside any agent session) may run them.
-var privilegedRe = regexp.MustCompile(`(?i)\bws(\.exe)?["']?\s+(judge\s+record|ship|loop)\b`)
+// redirectRe captures output redirection targets (`> f`, `>> f`, `2> f`), not `2>&1`.
+var redirectRe = regexp.MustCompile(`[0-9]?>{1,2}\s*([^\s&|;<>]+)`)
 
-var judgeBashTokens = []string{"verdict", "evidence", ".ws/", ".ws\\", "round-", "packet", "ws-hidden", "pr-body"}
+// pathTokenRe extracts path-like words, including those inside quoted inline scripts.
+var pathTokenRe = regexp.MustCompile(`[A-Za-z0-9_.~*?\-]*[/\\.][A-Za-z0-9_./\\*?\-]*`)
+
+var segmentSplit = regexp.MustCompile(`&&|\|\||[;|\n]`)
+
+// privileged ws subcommands that certify or ship work: only a human or CI runs them.
+var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"])ws(\.exe)?([\s)'"]|$)`)
+var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record`)
 
 var gitHistoryRe = regexp.MustCompile(`(?i)\bgit\b.*\b(log|show|grep|rev-list|cat-file|reflog|stash|blame|archive|ls-tree|whatchanged)\b`)
 
@@ -119,13 +124,107 @@ func matchAny(globs []string, rel string) (string, bool) {
 }
 
 func protectedFor(m *manifest.Manifest) []string {
-	p := append([]string{}, DefaultProtected...)
-	p = append(p, m.Protected...)
-	if r := role(); r == "implementer" || r == "judge" {
-		// Headless agents may not rewrite the requirement they are judged against.
-		p = append(p, "initiatives/*/requirement.md")
+	return append(append([]string{}, DefaultProtected...), m.Protected...)
+}
+
+// workspaceRel resolves a path token against cwd. inProject is true for paths inside a
+// project repo (project code is never workspace configuration).
+func workspaceRel(m *manifest.Manifest, cwd, token string) (rel string, inWorkspace, inProject bool) {
+	token = strings.Trim(token, `"'`+"`")
+	if token == "" {
+		return "", false, false
 	}
-	return p
+	if strings.HasPrefix(token, "~") {
+		return "", false, false
+	}
+	abs := absFrom(cwd, filepath.FromSlash(strings.ReplaceAll(token, "\\", "/")))
+	if _, _, ok := m.ProjectForPath(abs); ok {
+		return "", true, true
+	}
+	r, ok := relToRoot(m, abs)
+	return r, ok, false
+}
+
+// touchesProtected reports a Bash segment that mutates a protected workspace path.
+func touchesProtected(m *manifest.Manifest, cwd, cmd string) (string, bool) {
+	globs := protectedFor(m)
+	check := func(token string) (string, bool) {
+		if token == "/dev/null" || strings.EqualFold(token, "nul") {
+			return "", false
+		}
+		rel, inWS, inProj := workspaceRel(m, cwd, token)
+		if !inWS || inProj || rel == "" || rel == "." {
+			return "", false
+		}
+		low := strings.ToLower(rel)
+		if strings.HasPrefix(low, "rules/") {
+			// fixtures may be written (they prove a rule); rule definitions may not
+			if strings.Contains(low, "/fixtures/") {
+				return "", false
+			}
+			return rel, true
+		}
+		if _, hit := matchAny(globs, rel); hit {
+			return rel, true
+		}
+		if containsProtected(globs, rel) {
+			return rel, true // e.g. `rm -rf initiatives` or `mv rules x`
+		}
+		return "", false
+	}
+	for _, seg := range segmentSplit.Split(cmd, -1) {
+		for _, mm := range redirectRe.FindAllStringSubmatch(seg, -1) {
+			if rel, hit := check(mm[1]); hit {
+				return rel, true
+			}
+		}
+		if !mutatingRe.MatchString(seg) {
+			continue
+		}
+		tokens := append(strings.Fields(seg), pathTokenRe.FindAllString(seg, -1)...)
+		for _, tok := range tokens {
+			tok = strings.Trim(tok, `"'()$`+"`")
+			if tok == "" || strings.HasPrefix(tok, "-") {
+				continue
+			}
+			if rel, hit := check(tok); hit {
+				return rel, true
+			}
+		}
+	}
+	return "", false
+}
+
+// containsProtected reports a directory that is an ancestor of a protected glob
+// (rules, .claude, initiatives, initiatives/<id>, ...).
+func containsProtected(globs []string, rel string) bool {
+	segs := strings.Split(strings.ToLower(strings.Trim(rel, "/")), "/")
+	for _, g := range globs {
+		gsegs := strings.Split(strings.ToLower(strings.Trim(g, "/")), "/")
+		if len(segs) >= len(gsegs) {
+			continue
+		}
+		match := true
+		for i, sg := range segs {
+			if !rules.GlobMatch("/"+gsegs[i], sg) && !rules.GlobMatch("/"+sg, gsegs[i]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func privileged(cmd string) bool {
+	for _, seg := range segmentSplit.Split(cmd, -1) {
+		if wsWordRe.MatchString(seg) && privilegedRe.MatchString(seg) {
+			return true
+		}
+	}
+	return false
 }
 
 var writeTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
@@ -157,18 +256,13 @@ func PreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 	}
 	if in.ToolName == "Bash" {
 		cmd, _ := in.ToolInput["command"].(string)
-		if privilegedRe.MatchString(cmd) {
-			fmt.Fprintln(stderr, "ws: `ws judge record`, `ws ship` y `ws loop` no se ejecutan desde una sesión de agente: el veredicto lo emite un juez independiente (`ws judge run`) y el ship lo hace el humano o el outer loop.")
+		if privileged(cmd) {
+			fmt.Fprintln(stderr, "ws: `ws ship` y `ws loop` no se ejecutan desde una sesión de agente: los corre el humano en su terminal o el outer loop en CI (y ship vuelve a verificar y a juzgar por su cuenta).")
 			return ExitBlock
 		}
-		low := strings.ToLower(cmd)
-		if mutatingRe.MatchString(cmd) {
-			for _, tok := range protectedTokens {
-				if strings.Contains(low, tok) {
-					fmt.Fprintf(stderr, "ws: este comando parece modificar una ruta protegida (%q). Los agentes no tocan checks, reglas existentes, verificador, configuración ni evidencia. Si hace falta, explícaselo al humano.\n", tok)
-					return ExitBlock
-				}
-			}
+		if rel, hit := touchesProtected(m, in.Cwd, cmd); hit {
+			fmt.Fprintf(stderr, "ws: este comando modificaría %s, que está protegido. Los agentes no tocan checks, reglas existentes, verificador, configuración, requerimientos ni evidencia. Si hace falta, explícaselo al humano.\n", rel)
+			return ExitBlock
 		}
 	}
 	if role() == "judge" {
@@ -220,10 +314,27 @@ func judgePreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 	}
 	if in.ToolName == "Bash" {
 		cmd, _ := in.ToolInput["command"].(string)
-		low := strings.ReplaceAll(strings.ToLower(cmd), "judge-evidence", "")
-		for _, tok := range judgeBashTokens {
-			if strings.Contains(low, tok) {
-				return deny(fmt.Sprintf("veredictos, evidencia o estado previo (%q)", tok))
+		for _, tok := range pathTokenRe.FindAllString(cmd, -1) {
+			rel, inWS, inProj := workspaceRel(m, in.Cwd, tok)
+			if !inWS || inProj || rel == "" {
+				continue
+			}
+			low := strings.ToLower(rel)
+			if low == ".ws/judge-evidence" || strings.HasPrefix(low, ".ws/judge-evidence/") {
+				continue
+			}
+			if _, hit := matchAny(judgeHidden, rel); hit {
+				return deny(rel)
+			}
+			if strings.ContainsAny(rel, "*?[") {
+				// A wildcard could expand into hidden claims: test each segment as a glob.
+				for _, seg := range strings.Split(strings.ToLower(rel), "/") {
+					for _, name := range []string{".ws", "verdicts", "evidence"} {
+						if seg != "" && rules.GlobMatch("/"+seg, name) {
+							return deny(rel)
+						}
+					}
+				}
 			}
 		}
 		if _, _, inProject := m.ProjectForPath(absFrom(in.Cwd, ".")); !inProject && gitHistoryRe.MatchString(cmd) {

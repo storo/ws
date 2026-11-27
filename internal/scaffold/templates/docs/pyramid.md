@@ -23,7 +23,8 @@ Reglas de operación:
 
 ```
 ws initiative new → ws initiative start → (agente implementa; hooks: post-edit reglas, stop = ws check)
-  → ws initiative commit → ws verify → ws judge run (ciego, ≤3 rondas) → ws gate → ws ship [--auto-merge]
+  → ws initiative commit → ws verify → ws judge run (ciego, ≤3 rondas) → ws gate
+  → ws ship [--auto-merge]  (humano: re-verifica y re-juzga en su propio proceso)
 
 outer loop (CI): release → ws fuzz → iniciativa auto → implementador → juez → gate → PR con auto-merge
 ```

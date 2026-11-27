@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -37,19 +36,13 @@ type Opts struct {
 	Tee io.Writer
 }
 
-// ShellCommand builds the platform shell invocation for a command line.
+// ShellCommand builds the platform shell invocation for a command line: `sh -c` on Unix,
+// `cmd.exe /d /s /c "line"` on Windows (or $WS_SHELL -c, e.g. Git Bash, on either).
 func ShellCommand(ctx context.Context, line string) *exec.Cmd {
-	if runtime.GOOS == "windows" {
-		if sh := os.Getenv("WS_SHELL"); sh != "" {
-			return exec.CommandContext(ctx, sh, "-c", line)
-		}
-		return exec.CommandContext(ctx, "cmd", "/C", line)
+	if sh := os.Getenv("WS_SHELL"); sh != "" {
+		return exec.CommandContext(ctx, sh, "-c", line)
 	}
-	sh := os.Getenv("WS_SHELL")
-	if sh == "" {
-		sh = "sh"
-	}
-	return exec.CommandContext(ctx, sh, "-c", line)
+	return platformShell(ctx, line)
 }
 
 // Shell runs a command line through the platform shell.

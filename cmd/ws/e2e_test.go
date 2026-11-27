@@ -57,13 +57,6 @@ esac`)
 	return e
 }
 
-func must(t *testing.T, err error) {
-	t.Helper()
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func (e *env) script(name, body string) string {
 	p := filepath.Join(e.bin, name)
 	must(e.t, os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755))
@@ -221,7 +214,7 @@ func main() {
 	out := e.wsOK("init", ".", "--name", "demo")
 	contains(t, out, "workspace \"demo\" listo")
 	for _, f := range []string{"ws.yaml", ".gitignore", "AGENTS.md", "CLAUDE.md", ".claude/settings.json", ".claude/agents/judge.md", ".claude/agents/implementer.md",
-		".claude/commands/correct.md", ".claude/commands/judge.md", ".github/workflows/ws-check.yml", ".github/workflows/ws-loop.yml", "verify/web.mjs", "rules/README.md", "docs/pyramid.md"} {
+		".claude/commands/correct.md", ".claude/commands/judge.md", ".github/workflows/ws-check.yml", ".github/workflows/ws-loop.yml", "verify/web.mjs", "verify/package.json", "verify/package-lock.json", "rules/README.md", "docs/pyramid.md"} {
 		if _, err := os.Stat(filepath.Join(e.dir, f)); err != nil {
 			t.Errorf("init did not create %s", f)
 		}
@@ -327,13 +320,14 @@ func main() {
 		t.Fatal("judge stop must not be blocked by checks")
 	}
 	judgeDenied := map[string]string{
-		"grep at root":           fmt.Sprintf(`{"tool_name":"Grep","cwd":%q,"tool_input":{"pattern":"VERDICT"}}`, e.dir),
-		"glob round files":       fmt.Sprintf(`{"tool_name":"Glob","cwd":%q,"tool_input":{"pattern":"**/round-*.md"}}`, e.dir),
-		"read ws.yaml":           fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":"ws.yaml"}}`, e.dir),
-		"bash cat from subdir":   fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat verdicts/round-1.md"}}`, filepath.Join(e.dir, "initiatives", "x")),
-		"bash glob verdicts":     fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat initiatives/*/Verdict*/*"}}`, e.dir),
-		"bash meta git history":  fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"git log -p"}}`, e.dir),
-		"bash hidden dir lookup": fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ls /tmp/wsh-*; cat .ws/hidden.json"}}`, e.dir),
+		"grep at root":          fmt.Sprintf(`{"tool_name":"Grep","cwd":%q,"tool_input":{"pattern":"VERDICT"}}`, e.dir),
+		"glob round files":      fmt.Sprintf(`{"tool_name":"Glob","cwd":%q,"tool_input":{"pattern":"**/round-*.md"}}`, e.dir),
+		"read ws.yaml":          fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":"ws.yaml"}}`, e.dir),
+		"bash cat from subdir":  fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat verdicts/round-1.md"}}`, filepath.Join(e.dir, "initiatives", "x")),
+		"bash glob verdicts":    fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat initiatives/*/Verdict*/*"}}`, e.dir),
+		"bash meta git history": fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"git log -p"}}`, e.dir),
+		"bash hidden blobs":     fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat .ws/hidden-*/index.bin"}}`, e.dir),
+		"bash hidden key":       fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat ../../.ws/hidden.json"}}`, filepath.Join(e.dir, "initiatives", "x")),
 	}
 	for name, payload := range judgeDenied {
 		if c, _ := hook("pre-tool", payload); c != 2 {
@@ -404,11 +398,13 @@ func main() {
 	judgeScript := e.script("fake-judge", `packet=$(cat)
 printf '%s' "$packet" > "`+filepath.Join(e.root, "packet.md")+`"
 echo "role=$WS_ROLE" >> "`+judgeLog+`"
-# earlier claims must be physically absent while the judge works
+# earlier claims must be absent, and no plaintext of them readable anywhere, while the judge works
 for d in initiatives/*/verdicts initiatives/*/evidence .ws/judge .ws/state; do
   if [ -e "$d" ]; then echo "LEAK $d" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
 done
-if [ -f "`+filepath.Join(e.root, "judge-fail")+`" ]; then printf 'VERDICT: FAIL\nEVIDENCE: x\nDEFECTS:\n1. main.go:12 incorrecto\n'; exit 0; fi
+M1=DEFECT-; M2=MARKER7f3a
+if grep -rIl "$M1$M2" . "${TMPDIR:-/tmp}" 2>/dev/null | grep -v '/bin/' | head -1 | grep -q .; then echo "LEAK plaintext verdict" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
+if [ -f "`+filepath.Join(e.root, "judge-fail")+`" ]; then printf 'VERDICT: FAIL\nEVIDENCE: x\nDEFECTS:\n1. main.go:12 incorrecto %s\n' "$M1$M2"; exit 0; fi
 if [ -f "`+filepath.Join(e.root, "judge-crash")+`" ]; then printf 'VERDICT: PASS\nEVIDENCE: partial\n'; exit 3; fi
 printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	e.setLine("judge:", "judge: "+judgeScript)
@@ -576,12 +572,17 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	e.git(e.dir, "remote", "add", "origin", metaRemote)
 	out = e.wsOK("ship", id, "--auto-merge")
 	contains(t, out, "evidencia publicada en el meta-repo")
-	if files := e.git(metaRemote, "ls-tree", "-r", "--name-only", "main"); !strings.Contains(files, "initiatives/"+id+"/evidence/api/hello/hello.txt") || !strings.Contains(files, "initiatives/"+id+"/verdicts/round-4.md") {
+	if files := e.git(metaRemote, "ls-tree", "-r", "--name-only", "main"); !strings.Contains(files, "initiatives/"+id+"/evidence/api/hello/hello.txt") || !strings.Contains(files, "initiatives/"+id+"/verdicts/round-5.md") {
 		t.Fatalf("evidence not pushed to the meta-repo:\n%s", files)
 	}
 	body, _ := os.ReadFile(filepath.Join(e.dir, ".ws", "judge", id, "pr-body.md"))
 	contains(t, string(body), "initiatives/"+id+"/evidence/api/hello/hello.txt")
-	contains(t, string(body), "Juez ciego (ronda 4)")
+	contains(t, string(body), "Juez ciego (ronda 5)")
+	contains(t, out, "re-verificando en este proceso")
+	contains(t, out, "juez ciego nuevo en este proceso")
+	if st := e.git(e.dir, "status", "--porcelain", "--", "initiatives"); st != "" {
+		t.Fatalf("ship left initiative files uncommitted:\n%s", st)
+	}
 	contains(t, out, "https://example.test/api/pull/1")
 	ghLog, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	contains(t, string(ghLog), "pr create --base main --head ws/"+id)
@@ -605,7 +606,13 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 			id2 = x.ID
 		}
 	}
+	if br := e.git(api, "rev-parse", "--abbrev-ref", "HEAD"); br != "ws/"+id {
+		t.Fatalf("precondition: api should still be on the shipped branch, is on %s", br)
+	}
 	e.wsOK("initiative", "start", id2)
+	if br := e.git(api, "rev-parse", "--abbrev-ref", "HEAD"); br != "main" {
+		t.Fatalf("a dependent must be verified on its base branch, api is on %s", br)
+	}
 	must(t, os.WriteFile(filepath.Join(lib, "extra.go"), []byte("package lib\n\nfunc Extra() int { return 1 }\n"), 0o644))
 	e.wsOK("initiative", "commit", id2)
 	must(t, os.WriteFile(filepath.Join(e.root, "judge-fail"), nil, 0o644))
@@ -618,6 +625,17 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 		t.Fatalf("status = %s", in2.Status)
 	}
 	contains(t, e.wsFail("gate", id2), "needs-human")
+	// a human can reopen a needs-human initiative; history is archived, not deleted
+	out = e.wsOK("initiative", "reopen", id2)
+	contains(t, out, "3 veredicto(s) archivados")
+	must(t, os.Remove(filepath.Join(e.root, "judge-fail")))
+	contains(t, e.wsOK("judge", "run", id2), "VERDICT: PASS (ronda 1)")
+	if archived, _ := filepath.Glob(filepath.Join(e.dir, "initiatives", id2, "verdicts", "archive-*", "round-3.md")); len(archived) != 1 {
+		t.Fatal("reopen must archive earlier verdicts")
+	}
+	if leaks, err := os.ReadFile(filepath.Join(e.root, "leak.log")); err == nil {
+		t.Fatalf("earlier claims were readable by the judge:\n%s", leaks)
+	}
 }
 
 func TestOuterLoopFuzzToAutoMerge(t *testing.T) {
@@ -698,6 +716,21 @@ PY`)
 	if out := e.git(lib, "diff", "HEAD~1", "--", "lib.go"); !strings.Contains(out, `-		return ""`) {
 		t.Fatalf("fix not in commit:\n%s", out)
 	}
+
+	// while the fix PR is not merged, fuzzing the base branch again must not open another one
+	e.git(lib, "checkout", "-q", "main")
+	os.RemoveAll(filepath.Join(lib, "testdata"))
+	contains(t, e.wsFail("fuzz"), "ya registrada en "+in.ID)
+	if l, _ := initiative.List(m); len(l) != 1 {
+		t.Fatalf("duplicate fix initiative while the PR is pending: %d", len(l))
+	}
+	// once gh reports the PR merged, the same failure again is a regression: new initiative
+	e.script("gh", `if [ "$1 $2" = "pr view" ]; then echo MERGED; fi`)
+	os.RemoveAll(filepath.Join(lib, "testdata"))
+	contains(t, e.wsFail("fuzz"), "falla → iniciativa")
+	if l, _ := initiative.List(m); len(l) != 2 {
+		t.Fatalf("a regression after merge must open a new initiative, have %d", len(l))
+	}
 }
 
 // A fix that does not make the fuzz reproduction pass must never ship, even if the judge says PASS.
@@ -769,10 +802,14 @@ func TestUsageErrors(t *testing.T) {
 		t.Fatalf("loop with nothing to do: %d %s", code, out.String())
 	}
 	t.Setenv("CLAUDECODE", "1")
-	for _, args := range [][]string{{"loop"}, {"ship", "x"}, {"judge", "record", "x"}} {
+	for _, args := range [][]string{{"loop"}, {"ship", "x"}, {"initiative", "lock", "x"}, {"initiative", "reopen", "x"}} {
 		out.Reset()
-		if code := runMain(args, strings.NewReader("VERDICT: PASS\nEVIDENCE: trust me"), &out, &out); code != 1 || !strings.Contains(out.String(), "sesión de agente") {
+		if code := runMain(args, nil, &out, &out); code != 1 || !strings.Contains(out.String(), "sesión de agente") {
 			t.Fatalf("%v must be refused inside an agent session: %d %s", args, code, out.String())
 		}
+	}
+	out.Reset()
+	if code := runMain([]string{"judge", "record", "x"}, strings.NewReader("VERDICT: PASS\nEVIDENCE: trust me"), &out, &out); code != 2 {
+		t.Fatalf("there is no way to record a verdict by hand: %d %s", code, out.String())
 	}
 }

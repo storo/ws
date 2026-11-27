@@ -47,17 +47,20 @@ type Accept struct {
 }
 
 type Initiative struct {
-	ID        string            `yaml:"id" json:"id"`
-	Title     string            `yaml:"title" json:"title"`
-	Projects  []string          `yaml:"projects" json:"projects"`
-	Branch    string            `yaml:"branch" json:"branch"`
-	Status    string            `yaml:"status" json:"status"`
-	Source    string            `yaml:"source" json:"source"`
-	Auto      bool              `yaml:"auto,omitempty" json:"auto"`
-	DedupeKey string            `yaml:"dedupe_key,omitempty" json:"dedupe_key,omitempty"`
-	Accept    []Accept          `yaml:"accept,omitempty" json:"accept,omitempty"`
-	Created   time.Time         `yaml:"created" json:"created"`
-	PRs       map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
+	ID        string   `yaml:"id" json:"id"`
+	Title     string   `yaml:"title" json:"title"`
+	Projects  []string `yaml:"projects" json:"projects"`
+	Branch    string   `yaml:"branch" json:"branch"`
+	Status    string   `yaml:"status" json:"status"`
+	Source    string   `yaml:"source" json:"source"`
+	Auto      bool     `yaml:"auto,omitempty" json:"auto"`
+	DedupeKey string   `yaml:"dedupe_key,omitempty" json:"dedupe_key,omitempty"`
+	Accept    []Accept `yaml:"accept,omitempty" json:"accept,omitempty"`
+	// RequirementSHA locks requirement.md: set when the requirement is given at creation or by
+	// a human with `ws initiative lock`. Any later change blocks judging and the gate.
+	RequirementSHA string            `yaml:"requirement_sha,omitempty" json:"requirement_sha,omitempty"`
+	Created        time.Time         `yaml:"created" json:"created"`
+	PRs            map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
 
 	Dir string `yaml:"-" json:"-"`
 }
@@ -155,6 +158,12 @@ Cada criterio debe ser observable (un comando, una pantalla, un dato). El juez l
 	if err := os.WriteFile(in.RequirementPath(), []byte(req), 0o644); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(o.Requirement) != "" {
+		if err := in.CheckFilled(); err != nil {
+			return nil, err
+		}
+		in.RequirementSHA = sha(req)
+	}
 	return in, in.Save()
 }
 
@@ -231,8 +240,8 @@ func (i *Initiative) Scope(m *manifest.Manifest) []string {
 	return m.TopoOrder(manifest.Union(i.Projects, m.Dependents(i.Projects)))
 }
 
-// RequirementIsFilled rejects untouched templates so a judge never reviews a TODO.
-func (i *Initiative) RequirementIsFilled() error {
+// CheckFilled rejects untouched templates so a judge never reviews a TODO.
+func (i *Initiative) CheckFilled() error {
 	req, err := i.Requirement()
 	if err != nil {
 		return err
@@ -240,7 +249,46 @@ func (i *Initiative) RequirementIsFilled() error {
 	if strings.Contains(req, "TODO: pega aquí el requerimiento") || strings.Contains(req, "AC1: TODO") {
 		return fmt.Errorf("%s todavía es la plantilla: escribe el requerimiento verbatim y criterios de aceptación", i.RequirementPath())
 	}
+	if strings.TrimSpace(req) == "" {
+		return fmt.Errorf("%s está vacío", i.RequirementPath())
+	}
 	return nil
+}
+
+// Lock records the current requirement as the one the initiative will be judged against.
+func (i *Initiative) Lock() error {
+	if err := i.CheckFilled(); err != nil {
+		return err
+	}
+	req, err := i.Requirement()
+	if err != nil {
+		return err
+	}
+	i.RequirementSHA = sha(req)
+	return i.Save()
+}
+
+// CheckRequirement proves the requirement is filled, locked and unchanged since it was locked.
+func (i *Initiative) CheckRequirement() error {
+	if err := i.CheckFilled(); err != nil {
+		return err
+	}
+	if i.RequirementSHA == "" {
+		return fmt.Errorf("el requerimiento de %s no está fijado: un humano debe revisarlo y correr `ws initiative lock %s`", i.ID, i.ID)
+	}
+	req, err := i.Requirement()
+	if err != nil {
+		return err
+	}
+	if sha(req) != i.RequirementSHA {
+		return fmt.Errorf("%s cambió desde que se fijó: el requerimiento verbatim no se reescribe. Si el cambio es del humano, que corra `ws initiative lock %s`", i.RequirementPath(), i.ID)
+	}
+	return nil
+}
+
+func sha(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])[:16]
 }
 
 func validateAccept(m *manifest.Manifest, projects []string, acc []Accept) error {

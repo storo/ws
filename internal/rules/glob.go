@@ -11,7 +11,7 @@ var globCache sync.Map
 
 // GlobMatch matches slash-separated paths against gitignore-like globs:
 // `**` spans directories, `*` and `?` stay inside a segment, `{a,b}` alternates.
-// A pattern without `/` matches the base name at any depth.
+// A pattern without `/` matches the base name at any depth; a leading `/` anchors it to the root.
 func GlobMatch(pattern, path string) bool {
 	re, err := compileGlob(pattern)
 	if err != nil {
@@ -30,10 +30,12 @@ func compileGlob(pattern string) (*regexp.Regexp, error) {
 		return v.(*regexp.Regexp), nil
 	}
 	p := strings.TrimPrefix(pattern, "./")
+	anchored := strings.HasPrefix(p, "/") // "/ws.yaml" matches only at the root
+	p = strings.TrimPrefix(p, "/")
 	if p == "" {
 		return nil, fmt.Errorf("glob vacío")
 	}
-	anyDepth := !strings.Contains(strings.TrimSuffix(p, "/"), "/")
+	anyDepth := !anchored && !strings.Contains(strings.TrimSuffix(p, "/"), "/")
 	var b strings.Builder
 	b.WriteString("^")
 	if anyDepth {

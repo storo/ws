@@ -66,14 +66,15 @@ Pirámide
 Iniciativas
   initiative new <título> --projects a,b [--requirement-file F] [--accept p=cmd] [--auto]
   initiative list [--json] | show <id> | start <id> | commit <id> [-m msg]
+  initiative lock <id>               (humano) fija el requerimiento verbatim tras editarlo
+  initiative reopen <id>             (humano) archiva veredictos de una iniciativa needs-human
 
 Juez ciego, gate y ship
   judge packet <id> [--out F]        paquete ciego (requerimiento + diff + comandos)
-  judge record <id> [--file F]       registra la salida del juez (stdin por defecto)
   judge run <id>                     packet → agent.judge (WS_ROLE=judge) → record
   judge status <id>
   gate <id>                          ¿se puede mergear? (checks, evidencia, PASS)
-  ship <id> [--auto-merge] [--dry-run]
+  ship <id> [--auto-merge] [--dry-run]  (humano) re-verifica, juez nuevo, publica evidencia, abre PRs
 
 Outer loop
   fuzz [proyectos...]                fuzzing; cada falla nueva abre una iniciativa auto
@@ -127,10 +128,6 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	switch {
 	case cmd == "ship" || cmd == "loop":
 		if err := refuseInAgent(cmd); err != nil {
-			return err
-		}
-	case cmd == "judge" && len(rest) > 0 && rest[0] == "record":
-		if err := refuseInAgent("judge record"); err != nil {
 			return err
 		}
 	}
@@ -555,7 +552,7 @@ func cmdRule(m *manifest.Manifest, args []string, out io.Writer) error {
 
 func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(args) == 0 {
-		return usagef("uso: ws initiative new|list|show|start|commit")
+		return usagef("uso: ws initiative new|list|show|start|commit|lock|reopen")
 	}
 	switch args[0] {
 	case "new":
@@ -599,7 +596,7 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "✓ iniciativa %s\n  requerimiento: %s\n  rama: %s\n", in.ID, rel(m, in.RequirementPath()), in.Branch)
 		if req == "" {
-			fmt.Fprintln(out, "  completa el requerimiento verbatim y los criterios de aceptación antes de juzgar.")
+			fmt.Fprintf(out, "  completa el requerimiento verbatim y los criterios de aceptación, y fíjalo con `ws initiative lock %s`.\n", in.ID)
 		}
 		return nil
 	case "list":
@@ -630,6 +627,11 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(args) < 2 {
 		return usagef("uso: ws initiative %s <id>", args[0])
 	}
+	if args[0] == "lock" || args[0] == "reopen" {
+		if err := refuseInAgent("initiative " + args[0]); err != nil {
+			return err
+		}
+	}
 	in, err := initiative.Load(m, args[1])
 	if err != nil {
 		return err
@@ -646,6 +648,19 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 			fmt.Fprintf(out, "PR %s: %s\n", p, u)
 		}
 		fmt.Fprintf(out, "\n%s\n", req)
+		return nil
+	case "lock":
+		if err := in.Lock(); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "✓ requerimiento de %s fijado (%s)\n", in.ID, in.RequirementSHA)
+		return nil
+	case "reopen":
+		archived, err := judge.Reopen(in)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "✓ %s reabierta: %d veredicto(s) archivados en %s; el contador de rondas vuelve a 0\n", in.ID, archived, rel(m, in.VerdictsDir()))
 		return nil
 	case "start":
 		if err := loop.Start(m, in); err != nil {
@@ -730,17 +745,16 @@ func cmdVerify(m *manifest.Manifest, args []string, out io.Writer) error {
 
 func cmdJudge(m *manifest.Manifest, args []string, stdin io.Reader, out, stderr io.Writer) error {
 	if len(args) == 0 {
-		return usagef("uso: ws judge packet|record|run|status <id>")
+		return usagef("uso: ws judge packet|run|status <id>")
 	}
 	sub := args[0]
-	if sub == "record" {
-		if err := refuseInAgent("judge record"); err != nil {
-			return err
-		}
+	switch sub {
+	case "packet", "run", "status":
+	default:
+		return usagef("subcomando de judge desconocido %q (packet|run|status; los veredictos solo los registra `ws judge run`)", sub)
 	}
 	fs := flag.NewFlagSet("judge "+sub, flag.ContinueOnError)
 	outFile := fs.String("out", "", "")
-	inFile := fs.String("file", "", "")
 	pos, err := parse(fs, args[1:])
 	if err != nil {
 		return err
@@ -763,29 +777,6 @@ func cmdJudge(m *manifest.Manifest, args []string, stdin io.Reader, out, stderr 
 			return nil
 		}
 		fmt.Fprint(out, packet)
-		return nil
-	case "record":
-		var r io.Reader = stdin
-		if *inFile != "" {
-			f, err := os.Open(*inFile)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			r = f
-		}
-		b, err := io.ReadAll(r)
-		if err != nil {
-			return err
-		}
-		v, err := judge.Record(m, in, string(b), true)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "VERDICT: %s (ronda %d) → %s\nestado: %s\n", v.Verdict, v.Round, rel(m, v.File), in.Status)
-		if v.Verdict != judge.PASS {
-			return errFailed
-		}
 		return nil
 	case "run":
 		if strings.TrimSpace(m.Agent.Judge) == "" {
@@ -869,7 +860,8 @@ func cmdShip(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return gate.Ship(m, in, gate.ShipOptions{AutoMerge: *auto, DryRun: *dry}, out)
+	return gate.Ship(m, in, gate.ShipOptions{AutoMerge: *auto, DryRun: *dry, JudgeCommand: m.Agent.Judge,
+		JudgeTimeout: run.ParseTimeout(m.Agent.Timeout, 45*time.Minute)}, out)
 }
 
 func cmdFuzz(m *manifest.Manifest, args []string, out io.Writer) error {

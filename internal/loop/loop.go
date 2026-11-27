@@ -102,7 +102,7 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 		_ = in.Save()
 		return Outcome{ID: in.ID, Status: status, Detail: detail}
 	}
-	if err := in.RequirementIsFilled(); err != nil {
+	if err := in.CheckRequirement(); err != nil {
 		return result(initiative.StatusNeedsHuman, err.Error())
 	}
 	if err := Start(m, in); err != nil {
@@ -148,7 +148,7 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 		feedback, _ = judge.LastDefects(in)
 	}
 	// A PASS verdict against a dirty tree is impossible here: commitScope ran before the packet.
-	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip}, out); err != nil {
+	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip, VerifiedAndJudgedInProcess: true}, out); err != nil {
 		return result(initiative.StatusNeedsHuman, err.Error())
 	}
 	if o.DryRunShip {
@@ -185,6 +185,27 @@ func Start(m *manifest.Manifest, in *initiative.Initiative) error {
 			return err
 		}
 		if err := gitx.CheckoutBranch(dir, in.Branch, base); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	// Dependents are verified against what will be merged: their clean base branch.
+	for _, name := range m.Dependents(in.Projects) {
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		if !gitx.IsRepo(dir) {
+			continue // reported as "no clonado" by check/gate
+		}
+		cur, err := gitx.CurrentBranch(dir)
+		if err != nil {
+			return err
+		}
+		if cur == p.Branch {
+			continue
+		}
+		if dirty, _ := gitx.Dirty(dir); dirty {
+			return fmt.Errorf("%s (dependiente) está en %q con cambios locales: debe volver a %q para verificar la iniciativa", name, cur, p.Branch)
+		}
+		if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}

@@ -30,13 +30,13 @@ var ValidLayers = []string{LayerRules, LayerStatic, LayerVerify}
 // rules, the verifier, agent configuration and CI. Agents may not modify it, and the gate
 // refuses to merge while any of it has uncommitted changes in the meta-repo.
 var ProtectedConfig = []string{
-	"ws.yaml",
-	"rules/**",
-	"verify/**",
-	".claude/**",
-	".github/**",
-	"AGENTS.md",
-	"CLAUDE.md",
+	"/ws.yaml",
+	"/rules/**",
+	"/verify/**",
+	"/.claude/**",
+	"/.github/**",
+	"/AGENTS.md",
+	"/CLAUDE.md",
 }
 
 type Manifest struct {

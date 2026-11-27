@@ -158,7 +158,7 @@ func Fingerprints(m *manifest.Manifest, in *initiative.Initiative) (map[string]s
 // Packet builds the blind packet: requirement verbatim, raw diffs and commands. Nothing else:
 // no summaries, no test output, no evidence, no earlier verdicts.
 func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error) {
-	if err := in.RequirementIsFilled(); err != nil {
+	if err := in.CheckRequirement(); err != nil {
 		return "", 0, err
 	}
 	vs, err := Verdicts(in)
@@ -444,4 +444,34 @@ func LastDefects(in *initiative.Initiative) (string, error) {
 		return strings.TrimSpace(s[i:]), nil
 	}
 	return strings.TrimSpace(s), nil
+}
+
+// Reopen archives every verdict of an initiative (after a human intervened on a needs-human
+// initiative) so judging can start again from round 1. History is kept, never deleted.
+func Reopen(in *initiative.Initiative) (int, error) {
+	vs, err := Verdicts(in)
+	if err != nil {
+		return 0, err
+	}
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	archive := filepath.Join(in.VerdictsDir(), "archive-"+stamp)
+	if len(vs) > 0 {
+		if err := os.MkdirAll(archive, 0o755); err != nil {
+			return 0, err
+		}
+		entries, err := os.ReadDir(in.VerdictsDir())
+		if err != nil {
+			return 0, err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if err := os.Rename(filepath.Join(in.VerdictsDir(), e.Name()), filepath.Join(archive, e.Name())); err != nil {
+				return 0, err
+			}
+		}
+	}
+	in.Status = initiative.StatusInProgress
+	return len(vs), in.Save()
 }

@@ -60,9 +60,15 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 	if err != nil {
 		return nil, err
 	}
+	// A failure is already tracked while its initiative is unfinished, and also after "shipped"
+	// until every PR is actually merged: otherwise each run would open another fix PR while
+	// auto-merge is still pending. A merged fix that fails again is a regression: new initiative.
 	open := map[string]string{}
 	for _, in := range existing {
-		if in.DedupeKey != "" && in.Status != initiative.StatusShipped {
+		if in.DedupeKey == "" {
+			continue
+		}
+		if in.Status != initiative.StatusShipped || !allMerged(m, in) {
 			open[in.DedupeKey] = in.ID
 		}
 	}
@@ -92,7 +98,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 			fd.Key = dedupeKey(name, f.Name, fd.Output)
 			if id, ok := open[fd.Key]; ok {
 				fd.Duplicate = id
-				fmt.Fprintf(out, "  ✗ falla ya registrada en %s\n", id)
+				fmt.Fprintf(out, "  ✗ falla ya registrada en %s (sin iniciativa nueva mientras no esté mergeada)\n", id)
 				findings = append(findings, fd)
 				continue
 			}
@@ -145,4 +151,23 @@ Salida del fuzzer (final):
 - [ ] AC2: existe un test de regresión determinista que ejercita el input que fallaba, falla sin el fix y pasa con él.
 - [ ] AC3: `+"`ws check`"+` pasa para `+"`%[1]s`"+` y sus dependientes, sin desactivar reglas ni checks.
 `, p.Name, f.Name, p.Path, fd.ExitCode, f.Run, tail)
+}
+
+// allMerged asks gh for the state of every PR of a shipped initiative. Unknown counts as not
+// merged, so a failure is never duplicated just because gh is unavailable.
+func allMerged(m *manifest.Manifest, in *initiative.Initiative) bool {
+	if len(in.PRs) == 0 {
+		return false
+	}
+	for name, url := range in.PRs {
+		p, ok := m.Project(name)
+		if !ok {
+			return false
+		}
+		r := run.Exec(run.Opts{Dir: m.Dir(p), Timeout: time.Minute}, "gh", "pr", "view", url, "--json", "state", "--jq", ".state")
+		if !r.OK() || strings.TrimSpace(r.Stdout) != "MERGED" {
+			return false
+		}
+	}
+	return true
 }
