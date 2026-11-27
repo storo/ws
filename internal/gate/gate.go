@@ -51,6 +51,9 @@ func Preconditions(m *manifest.Manifest, in *initiative.Initiative) []string {
 	if err := in.CheckRequirement(); err != nil {
 		add("%v", err)
 	}
+	if err := in.SpecCommitted(m.Root); err != nil {
+		add("%v", err)
+	}
 	if in.Status == initiative.StatusNeedsHuman {
 		add("la iniciativa está en needs-human: un humano debe revisarla")
 	}
@@ -78,14 +81,24 @@ func Preconditions(m *manifest.Manifest, in *initiative.Initiative) []string {
 		if !own[name] && br != p.Branch {
 			add("%s (dependiente): está en la rama %q y debe estar en su rama base %q para verificar la iniciativa contra lo que se va a mergear", name, br, p.Branch)
 		}
-		if dirty, _ := gitx.Dirty(dir); dirty {
+		if dirty, err := gitx.Dirty(dir); err != nil {
+			add("%s: no se pudo comprobar que el árbol esté limpio: %v", name, err)
+		} else if dirty {
 			add("%s: hay cambios sin commitear; lo que se juzga y verifica debe ser exactamente lo que se mergea", name)
 		}
 		if own[name] {
-			if base, err := gitx.BaseRef(dir, p.Branch); err == nil {
-				if n, err := gitx.CommitsAhead(dir, base); err == nil && n > 0 {
-					anyAhead = true
-				}
+			base, err := gitx.BaseRef(dir, p.Branch)
+			if err != nil {
+				add("%s: %v", name, err)
+				continue
+			}
+			n, err := gitx.CommitsAhead(dir, base)
+			if err != nil {
+				add("%s: no se pudo contar commits sobre %s: %v", name, base, err)
+				continue
+			}
+			if n > 0 {
+				anyAhead = true
 			}
 		}
 	}
@@ -177,13 +190,34 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 	if in.PRs == nil {
 		in.PRs = map[string]string{}
 	}
+	autoMerge := o.AutoMerge
+	if autoMerge {
+		if missing := withoutEvidence(m, in); len(missing) > 0 {
+			// Auto-merge needs evidence beyond the judge: runtime verification or deterministic
+			// acceptance commands. Without it the PR is opened for human review only.
+			fmt.Fprintf(out, "• sin auto-merge: %s no tiene(n) evidencia runtime (verify) ni criterios de aceptación deterministas (--accept); el PR queda para revisión humana\n", strings.Join(missing, ", "))
+			autoMerge = false
+		}
+	}
+	shipped := 0
 	for _, name := range m.TopoOrder(in.Projects) {
 		p, _ := m.Project(name)
 		dir := m.Dir(p)
-		base, _ := gitx.BaseRef(dir, p.Branch)
-		if n, _ := gitx.CommitsAhead(dir, base); n == 0 {
+		base, err := gitx.BaseRef(dir, p.Branch)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		n, err := gitx.CommitsAhead(dir, base)
+		if err != nil {
+			return fmt.Errorf("%s: no se pudo contar commits sobre %s: %w", name, base, err)
+		}
+		if n == 0 {
 			fmt.Fprintf(out, "• %s: sin commits nuevos, no se abre PR\n", name)
 			continue
+		}
+		head, err := gitx.HeadSHA(dir)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 		title := fmt.Sprintf("[%s] %s", in.ID, in.Title)
 		steps := [][]string{
@@ -194,8 +228,8 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 				fmt.Fprintf(out, "(dry-run) %s: %s\n", name, strings.Join(s, " "))
 			}
 			fmt.Fprintf(out, "(dry-run) %s: gh pr create --base %s --head %s --title %q --body-file %s\n", name, p.Branch, in.Branch, title, bodyFile)
-			if o.AutoMerge {
-				fmt.Fprintf(out, "(dry-run) %s: gh pr merge --auto --squash --delete-branch <pr>\n", name)
+			if autoMerge {
+				fmt.Fprintf(out, "(dry-run) %s: gh pr merge --auto --squash --delete-branch --match-head-commit %s <pr>\n", name, head)
 			}
 			continue
 		}
@@ -221,9 +255,11 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 			url = strings.TrimSpace(lines[len(lines)-1])
 		}
 		in.PRs[name] = url
+		shipped++
 		fmt.Fprintf(out, "✓ %s: %s\n", name, url)
-		if o.AutoMerge {
-			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "merge", url, "--auto", "--squash", "--delete-branch")
+		if autoMerge {
+			// Bound to the exact commit that passed the gate: anything pushed later is not merged.
+			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "merge", url, "--auto", "--squash", "--delete-branch", "--match-head-commit", head)
 			if !r.OK() {
 				return fmt.Errorf("%s: gh pr merge --auto: %s (¿auto-merge habilitado en el repo y branch protection con checks requeridos?)", name, strings.TrimSpace(r.Output))
 			}
@@ -232,6 +268,9 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 	}
 	if o.DryRun {
 		return nil
+	}
+	if shipped == 0 {
+		return fmt.Errorf("no se abrió ningún PR: ningún proyecto tiene commits nuevos")
 	}
 	in.Status = initiative.StatusShipped
 	if err := in.Save(); err != nil {
@@ -260,6 +299,27 @@ func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Write
 	}
 	fmt.Fprintln(out, "✓ estado shipped y URLs de PR registrados en el meta-repo")
 	return nil
+}
+
+// withoutEvidence lists changed projects with neither runtime verification nor acceptance commands.
+func withoutEvidence(m *manifest.Manifest, in *initiative.Initiative) []string {
+	var out []string
+	for _, name := range in.Projects {
+		p, _ := m.Project(name)
+		if p.Verify != nil {
+			continue
+		}
+		covered := false
+		for _, a := range in.Accept {
+			if a.Project == name {
+				covered = true
+			}
+		}
+		if !covered {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // published tells the PR body where reviewers can open the evidence.

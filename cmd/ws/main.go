@@ -653,14 +653,14 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 		if err := in.Lock(); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "✓ requerimiento de %s fijado (%s)\n", in.ID, in.RequirementSHA)
+		fmt.Fprintf(out, "✓ requerimiento de %s fijado (%s)\n  revísalo y commitéalo en el meta-repo (git add initiatives/%s && git commit): hasta entonces no se puede juzgar ni mergear\n", in.ID, in.RequirementSHA, in.ID)
 		return nil
 	case "reopen":
 		archived, err := judge.Reopen(in)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "✓ %s reabierta: %d veredicto(s) archivados en %s; el contador de rondas vuelve a 0\n", in.ID, archived, rel(m, in.VerdictsDir()))
+		fmt.Fprintf(out, "✓ %s reabierta: %d veredicto(s) archivados en %s; el contador de rondas vuelve a 0\n  commitea la reapertura en el meta-repo (git add initiatives/%s && git commit): hasta entonces no se puede juzgar ni mergear\n", in.ID, archived, rel(m, in.VerdictsDir()), in.ID)
 		return nil
 	case "start":
 		if err := loop.Start(m, in); err != nil {

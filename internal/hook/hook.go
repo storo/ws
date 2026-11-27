@@ -78,7 +78,11 @@ var segmentSplit = regexp.MustCompile(`&&|\|\||[;|\n]`)
 
 // privileged ws subcommands that certify or ship work: only a human or CI runs them.
 var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"])ws(\.exe)?([\s)'"]|$)`)
-var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record`)
+var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record|initiative\s+(lock|reopen)\b`)
+
+// gitWriteRe are git operations that create or move commits. Agents never run them: project
+// work is committed with `ws initiative commit`, and only a human commits the meta-repo.
+var gitWriteRe = regexp.MustCompile(`(?i)\bgit\b[^|;&]*\s(commit|push|add|reset|rebase|merge|cherry-pick|am|update-ref|replace|tag|filter-branch|filter-repo|notes|fast-import)(\s|$)`)
 
 var gitHistoryRe = regexp.MustCompile(`(?i)\bgit\b.*\b(log|show|grep|rev-list|cat-file|reflog|stash|blame|archive|ls-tree|whatchanged)\b`)
 
@@ -257,8 +261,14 @@ func PreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 	if in.ToolName == "Bash" {
 		cmd, _ := in.ToolInput["command"].(string)
 		if privileged(cmd) {
-			fmt.Fprintln(stderr, "ws: `ws ship` y `ws loop` no se ejecutan desde una sesión de agente: los corre el humano en su terminal o el outer loop en CI (y ship vuelve a verificar y a juzgar por su cuenta).")
+			fmt.Fprintln(stderr, "ws: `ws ship`, `ws loop` y `ws initiative lock|reopen` no se ejecutan desde una sesión de agente: los corre el humano en su terminal o el outer loop en CI.")
 			return ExitBlock
+		}
+		for _, seg := range segmentSplit.Split(cmd, -1) {
+			if gitWriteRe.MatchString(seg) {
+				fmt.Fprintln(stderr, "ws: los agentes no crean ni mueven commits (git commit/push/add/reset/...). Para el trabajo de una iniciativa usa `ws initiative commit <id>` cuando el humano lo pida; el meta-repo lo commitea solo el humano.")
+				return ExitBlock
+			}
 		}
 		if rel, hit := touchesProtected(m, in.Cwd, cmd); hit {
 			fmt.Fprintf(stderr, "ws: este comando modificaría %s, que está protegido. Los agentes no tocan checks, reglas existentes, verificador, configuración, requerimientos ni evidencia. Si hace falta, explícaselo al humano.\n", rel)

@@ -15,6 +15,7 @@ import (
 	"github.com/storo/ws/internal/initiative"
 	"github.com/storo/ws/internal/manifest"
 	"github.com/storo/ws/internal/run"
+	"github.com/storo/ws/internal/verify"
 )
 
 const defaultFuzzTimeout = 15 * time.Minute
@@ -86,10 +87,23 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 		for _, f := range p.Fuzz {
 			ran++
 			fmt.Fprintf(out, "· fuzz %s/%s: %s\n", name, f.Name, f.Run)
-			r := run.Shell(f.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(f.Timeout, defaultFuzzTimeout), Env: map[string]string{"WS_PROJECT": name}})
+			timeout := run.ParseTimeout(f.Timeout, defaultFuzzTimeout)
+			var r run.Result
+			if f.Server {
+				var err error
+				if r, err = verify.RunWithApp(m, p, f.Run, nil, timeout); err != nil {
+					return findings, fmt.Errorf("fuzz %s/%s: %w", name, f.Name, err)
+				}
+			} else {
+				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, Env: map[string]string{"WS_PROJECT": name}})
+			}
 			if r.OK() {
 				fmt.Fprintf(out, "  ✓ sin fallas\n")
 				continue
+			}
+			if f.Server && r.ExitCode == 2 {
+				// verify/fuzz.mjs convention: exit 2 means the fuzzer itself broke, not the app.
+				return findings, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio (exit 2), no se abre iniciativa:\n%s", name, f.Name, run.Tail(r.Output, 20))
 			}
 			fd := FuzzFinding{Project: name, Target: f.Name, Command: f.Run, ExitCode: r.ExitCode, Output: r.Output}
 			if r.TimedOut {
@@ -110,7 +124,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				Auto:        true,
 				DedupeKey:   fd.Key,
 				// The reproduction becomes a deterministic acceptance check: the gate re-runs it.
-				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout}},
+				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout, Server: f.Server, Env: reproEnv(fd.Output)}},
 			})
 			if err != nil {
 				return findings, err
@@ -170,4 +184,20 @@ func allMerged(m *manifest.Manifest, in *initiative.Initiative) bool {
 		}
 	}
 	return true
+}
+
+// reproEnvRe lets a fuzzer pin its reproduction: a line `WS_REPRO_ENV: KEY=VALUE` (e.g. the
+// random seed) is replayed in the acceptance check, so the gate re-runs the same failing case.
+var reproEnvRe = regexp.MustCompile(`(?m)^WS_REPRO_ENV:\s*([A-Z][A-Z0-9_]*)=(\S*)\s*$`)
+
+func reproEnv(output string) map[string]string {
+	ms := reproEnvRe.FindAllStringSubmatch(output, -1)
+	if len(ms) == 0 {
+		return nil
+	}
+	env := map[string]string{}
+	for _, mm := range ms {
+		env[mm[1]] = mm[2]
+	}
+	return env
 }

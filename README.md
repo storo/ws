@@ -61,21 +61,33 @@ ws gate <id>                    # diagnóstico: checks, evidencia y PASS registr
 ws ship <id> --auto-merge       # (humano) publica evidencia en el meta-repo, push + gh pr create + auto-merge
 ```
 
-Garantías:
+## Modelo de confianza
 
-- **El PASS que mergea lo produce el proceso que mergea**: `ws ship` (que corre el humano o el outer loop, nunca un agente) no confía en la evidencia ni en los veredictos guardados en disco, porque cualquier archivo puede falsificarlo un agente con shell. Antes de abrir PRs re-ejecuta las reglas, los checks y los criterios de aceptación, vuelve a correr `ws verify` y lanza un juez ciego nuevo en su propio proceso. No existe `ws judge record`: los veredictos solo los registra `ws judge run`. `ws gate` es un diagnóstico de lo registrado.
-- **Los agentes no shipean ni reabren**: `ws ship`, `ws loop`, `ws initiative lock` y `ws initiative reopen` se niegan a correr en una sesión de agente (`CLAUDECODE`/`WS_ROLE`). El hook PreToolUse los bloquea también vía Bash (incluido `$(which ws) ship`), y `.claude/settings.json` deniega `git commit/push/add/reset`, `gh pr create/merge` y esos comandos.
-- **La configuración que define la calidad no se debilita en silencio**: los agentes no pueden tocar `ws.yaml`, las reglas existentes, `verify/`, `.claude/`, `.github/`, `AGENTS.md`/`CLAUDE.md` de la raíz, los requerimientos, la evidencia ni los veredictos. La protección cubre Edit/Write sin distinguir mayúsculas (Windows/macOS) y comandos Bash que escriben en esas rutas, resueltas contra el cwd: el código dentro de `projects/` nunca cuenta como configuración. El gate exige además que esa configuración esté commiteada en el meta-repo, y cada veredicto guarda su hash. Las reglas nuevas y sus fixtures sí se pueden crear (`/correct`); un humano las commitea.
-- **Requerimiento fijo**: `requirement.md` queda fijado (hash en `initiative.yaml`) al crear la iniciativa con `--requirement-file`, o con `ws initiative lock` después de que un humano lo escriba. Si cambia, no se puede juzgar y el gate se cierra.
-- **Evidencia y veredicto caducan solos**: se ligan al fingerprint (HEAD + diff + untracked) de cada proyecto, y el veredicto también al requerimiento, a los criterios de aceptación y a la configuración protegida. `evidence.json` se contrasta con el disco: los archivos deben coincidir exactamente, incluido `output.log`, y con los mismos hashes.
-- **Juez ciego**: el paquete trae solo el requerimiento, el diff y los comandos. Mientras juzga, los veredictos, la evidencia y el estado previos se **cifran** (AES-256-GCM, clave aleatoria) y el texto plano se borra; un `grep -r` o un `find -exec cat` solo ve bytes cifrados. Si algo se interrumpe, el próximo comando `ws` restaura. Con `WS_ROLE=judge`, los hooks lo confinan al código de los proyectos y a su propia evidencia (`.ws/judge-evidence/`), y le bloquean la historia git del meta-repo. El veredicto por defecto es FAIL: falta un `VERDICT:` válido, hay eco de la plantilla, hay PASS sin `EVIDENCE`, el juez falló o hizo timeout, o algo cambió mientras juzgaba.
-- **Tres FAIL → needs-human**: no se lanzan más jueces. Un humano corrige y corre `ws initiative reopen <id>`, que archiva los veredictos (no los borra) y reinicia las rondas.
-- **Criterios de aceptación deterministas**: `--accept proyecto=comando` declara comandos que deben salir con exit 0. Las iniciativas de fuzz llevan la reproducción como criterio, así que un "fix" que no la hace pasar ni siquiera llega al juez. Mientras el PR del fix no esté mergeado (según `gh pr view`), la misma falla no abre otra iniciativa. Si reaparece después del merge, es una regresión y abre una nueva.
-- **Verify honesto**: si algo ya responde en `ready_url` antes de arrancar, falla. Si el servidor muere durante la verificación, falla. Los dependientes se verifican en su rama base. Al terminar, mata el árbol de procesos completo (`taskkill /T /F` en Windows).
-- **La evidencia llega al PR**: `ws ship` commitea y pushea `initiatives/<id>` (requerimiento, evidencia, veredictos y luego el estado shipped con las URLs de los PRs) al meta-repo, y cada PR enlaza los archivos y embebe las capturas.
-- **Windows**: los comandos se pasan a `cmd.exe /d /s /c "..."` sin re-escapar las comillas. CI corre en Linux, macOS y Windows (`TestPortableFlow` ejercita el shell, hooks, juez y gate en las tres).
+**La garantía dura es la separación de credenciales.** Un agente que corre con tu mismo usuario del sistema y tiene shell puede, en último término, esquivar cualquier guard basado en patrones (`sh script.sh`). Por eso lo que mergea corre donde el agente no llega:
 
-Límites conocidos: el guard de Bash de los hooks es de mejor esfuerzo (con shell y el mismo usuario del sistema siempre se puede ofuscar un comando). Lo que no depende de eso es que `ws ship` re-verifica y re-juzga en su propio proceso.
+- **Outer loop y ship en CI** (`ws-loop.yml`): el meta-repo se clona limpio desde origin, ws re-verifica y re-juzga en su propio proceso, y el token con permiso de push y merge (`WS_REPOS_TOKEN`) solo existe en ese job. Los agentes (`claude -p`) corren dentro del job, pero los hooks los limitan y ningún resultado suyo se acepta sin re-ejecutarlo.
+- **En los repos de proyecto**: protección de rama con checks requeridos y auto-merge solo para ese token. `ws ship` ata el merge al commit exacto que pasó el gate (`--match-head-commit`), así que un push posterior al PR no se mergea solo.
+- **En local**, si quieres la misma garantía, corre los agentes como otro usuario o en un contenedor (devcontainer) sin tu token de GitHub. Si no, los hooks son una barrera de mejor esfuerzo, y la última palabra la tiene el `ws ship` que corres tú.
+
+Lo que ws impone en cualquier caso:
+
+- **El PASS que mergea lo produce el proceso que mergea**: `ws ship` no confía en la evidencia ni en los veredictos guardados en disco. Antes de abrir PRs re-ejecuta reglas, checks y criterios de aceptación, vuelve a correr `ws verify` y lanza un juez ciego nuevo. No existe `ws judge record`. `ws gate` es solo un diagnóstico.
+- **La iniciativa está commiteada**: `ws initiative new` commitea `initiative.yaml` y `requirement.md` en el meta-repo. Gate y juez exigen que el requerimiento y la especificación (proyectos, criterios de aceptación, lock, reaperturas) sean idénticos a lo commiteado. Editarlos con cualquier herramienta, o un `ws initiative lock|reopen` que no commiteó un humano, deja el gate cerrado. Los agentes no pueden commitear: el hook bloquea `git commit/push/add/reset/...` y `.claude/settings.json` los deniega.
+- **Configuración protegida**: los agentes no pueden tocar `ws.yaml`, las reglas existentes, `verify/`, `.claude/`, `.github/`, `AGENTS.md`/`CLAUDE.md` de la raíz, los requerimientos, la evidencia ni los veredictos. La protección cubre Edit/Write sin distinguir mayúsculas y comandos Bash que escriben en esas rutas, resueltas contra el cwd. El gate exige que esa configuración esté commiteada y cada veredicto guarda su hash. Las reglas nuevas y sus fixtures sí se pueden crear (`/correct`); un humano las commitea.
+- **Privilegios**: `ws ship`, `ws loop`, `ws initiative lock` y `ws initiative reopen` se niegan a correr en una sesión de agente (`CLAUDECODE`/`WS_ROLE`) y el hook los bloquea en Bash. Si un agente lo logra por otra vía, el cambio queda sin commitear y el gate sigue cerrado.
+- **Evidencia y veredicto caducan solos**: se ligan al fingerprint de cada proyecto (HEAD + diff + untracked), y el veredicto también al requerimiento, a los criterios y a la configuración protegida. `evidence.json` se contrasta con el disco: archivos exactos, incluido `output.log`, y hashes.
+- **Juez ciego**: el paquete trae solo el requerimiento, el diff y los comandos. Mientras juzga:
+  - Los veredictos, la evidencia y el estado previos se cifran (AES-256-GCM, clave aleatoria) y el texto plano se borra.
+  - `.ws/judge.lock` evita que otro comando `ws` concurrente los restaure o que arranquen dos jueces. Si el juez muere, el siguiente comando detecta el lock huérfano y restaura.
+  - La evidencia del juez anterior (`.ws/judge-evidence`) se borra en cada ronda.
+  - Con `WS_ROLE=judge`, los hooks lo confinan al código de los proyectos y le bloquean la historia git del meta-repo.
+  - El veredicto por defecto es FAIL: falta `VERDICT:` válido, hay eco de la plantilla, hay PASS sin `EVIDENCE`, el juez falló o hizo timeout, o algo cambió mientras juzgaba.
+- **Tres FAIL → needs-human**: no se lanzan más jueces. Un humano corrige, corre `ws initiative reopen <id>` (archiva los veredictos, no los borra) y commitea la reapertura.
+- **Auto-merge solo con evidencia más allá del juez**: cada proyecto cambiado necesita evidencia runtime (`verify`) o criterios de aceptación deterministas (`--accept`). Sin eso, `ws ship --auto-merge` abre el PR para revisión humana y no activa el auto-merge.
+- **Criterios de aceptación deterministas**: `--accept proyecto=comando` declara comandos que deben salir con exit 0. Las iniciativas de fuzz llevan la reproducción como criterio, con la semilla fijada, así que un "fix" que no la hace pasar ni llega al juez. Mientras el PR del fix no esté mergeado, la misma falla no abre otra iniciativa. Si reaparece después del merge, es una regresión.
+- **Verify honesto**: si algo ya responde en `ready_url` antes de arrancar, falla. Si el servidor muere durante la verificación, también falla. Los dependientes se verifican en su rama base y al terminar se mata el árbol de procesos completo (`taskkill /T /F` en Windows).
+- **La evidencia llega al PR**: `ws ship` commitea y pushea `initiatives/<id>` al meta-repo, y cada PR enlaza los archivos y embebe las capturas.
+- **Windows**: los comandos se pasan a `cmd.exe /d /s /c "..."` sin re-escapar las comillas. CI en Linux, macOS y Windows.
 
 ## Reglas (corrección → check)
 
@@ -94,10 +106,24 @@ ws check --layer rules          # violaciones existentes: límpialas también
 ## Outer loop
 
 ```bash
-ws fuzz                         # corre fuzz de ws.yaml; cada falla nueva (deduplicada) abre una iniciativa auto
+ws fuzz                         # corre los fuzz de ws.yaml; cada falla nueva (deduplicada) abre una iniciativa auto
 ws loop --auto-merge            # base limpia → sync → fuzz → por iniciativa auto:
-                                #   implementador (agent.implement, ≤3 intentos hasta checks+verify verdes)
-                                #   → commit → juez ciego (agent.judge, ≤3 rondas) → gate → PR con auto-merge
+                                #   implementador (agent.implement, ≤3 intentos hasta checks+aceptación+verify verdes)
+                                #   → commit → juez ciego (agent.judge, ≤3 rondas) → ship (re-verifica) → PR con auto-merge
+```
+
+Fuzzers:
+
+- **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit distinto de 0 es un hallazgo.
+- **UI "como usuario"**: `verify/fuzz.mjs` con `server: true` levanta la app con la config de `verify` y la recorre al azar con Playwright. Hace clicks, llena campos con valores borde (vacío, 5000 caracteres, unicode, inyección), Enter, back y reload. Falla ante excepciones, `console.error`, HTTP 5xx o crash.
+  - La semilla se imprime como `WS_REPRO_ENV: WS_FUZZ_SEED=<n>` y queda fijada en el criterio de aceptación del fix.
+  - Exit 2 significa que el propio fuzzer falló, y entonces no se abre ninguna iniciativa.
+
+```yaml
+    fuzz:
+      - name: ui
+        server: true
+        run: node ../../verify/fuzz.mjs
 ```
 
 `agent.implement` y `agent.judge` reciben el prompt por stdin (por defecto `claude -p ...`). En CI, `ws-loop.yml` corre ante un `repository_dispatch: release` de cualquier proyecto, a diario o a mano, y commitea iniciativas, evidencia y veredictos al meta-repo.

@@ -115,7 +115,7 @@ func main() {
 		return out
 	}
 	must(t, os.MkdirAll(ws, 0o755))
-	ok("init", ".", "--name", "portable")
+	ok("init", ".", "--name", "portable: ñ #1")
 	ok("project", "add", "app", "--repo", remote, "--check", `vet=go vet ./...`, "--check", `quoted=git log -1 "--format=%s"`)
 	manifestPath := filepath.Join(ws, "ws.yaml")
 	raw, _ := os.ReadFile(manifestPath)

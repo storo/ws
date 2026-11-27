@@ -214,7 +214,7 @@ func main() {
 	out := e.wsOK("init", ".", "--name", "demo")
 	contains(t, out, "workspace \"demo\" listo")
 	for _, f := range []string{"ws.yaml", ".gitignore", "AGENTS.md", "CLAUDE.md", ".claude/settings.json", ".claude/agents/judge.md", ".claude/agents/implementer.md",
-		".claude/commands/correct.md", ".claude/commands/judge.md", ".github/workflows/ws-check.yml", ".github/workflows/ws-loop.yml", "verify/web.mjs", "verify/package.json", "verify/package-lock.json", "rules/README.md", "docs/pyramid.md"} {
+		".claude/commands/correct.md", ".claude/commands/judge.md", ".github/workflows/ws-check.yml", ".github/workflows/ws-loop.yml", "verify/web.mjs", "verify/fuzz.mjs", "verify/package.json", "verify/package-lock.json", "rules/README.md", "docs/pyramid.md"} {
 		if _, err := os.Stat(filepath.Join(e.dir, f)); err != nil {
 			t.Errorf("init did not create %s", f)
 		}
@@ -403,7 +403,10 @@ for d in initiatives/*/verdicts initiatives/*/evidence .ws/judge .ws/state; do
   if [ -e "$d" ]; then echo "LEAK $d" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
 done
 M1=DEFECT-; M2=MARKER7f3a
-if grep -rIl "$M1$M2" . "${TMPDIR:-/tmp}" 2>/dev/null | grep -v '/bin/' | head -1 | grep -q .; then echo "LEAK plaintext verdict" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
+# -D skip: never block on FIFOs/sockets; scope: the workspace, where ws keeps (encrypted) claims
+if grep -rIl -D skip "$M1$M2" . 2>/dev/null | head -1 | grep -q .; then echo "LEAK plaintext verdict" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
+# a previous judge round's own observations must be gone too
+if [ -e .ws/judge-evidence/marker.txt ]; then echo "LEAK previous judge evidence" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
 if [ -f "`+filepath.Join(e.root, "judge-fail")+`" ]; then printf 'VERDICT: FAIL\nEVIDENCE: x\nDEFECTS:\n1. main.go:12 incorrecto %s\n' "$M1$M2"; exit 0; fi
 if [ -f "`+filepath.Join(e.root, "judge-crash")+`" ]; then printf 'VERDICT: PASS\nEVIDENCE: partial\n'; exit 3; fi
 printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
@@ -426,6 +429,9 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 		t.Fatalf("slug: %s", id)
 	}
 	contains(t, e.wsOK("initiative", "show", id), "alcance (con dependientes): api")
+	if last := e.git(e.dir, "log", "-1", "--format=%s"); !strings.Contains(last, "ws("+id+"): nueva iniciativa") {
+		t.Fatalf("a new initiative must be committed to the meta-repo, last commit: %q", last)
+	}
 	listJSON := e.wsOK("initiative", "list", "--json")
 	contains(t, listJSON, `"id": "`+id+`"`)
 	contains(t, listJSON, `"status": "open"`)
@@ -586,7 +592,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	contains(t, out, "https://example.test/api/pull/1")
 	ghLog, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	contains(t, string(ghLog), "pr create --base main --head ws/"+id)
-	contains(t, string(ghLog), "pr merge https://example.test/api/pull/1 --auto --squash --delete-branch")
+	contains(t, string(ghLog), "pr merge https://example.test/api/pull/1 --auto --squash --delete-branch --match-head-commit "+e.git(api, "rev-parse", "HEAD"))
 	if got := e.git(filepath.Join(e.remote, "api.git"), "branch", "--list", "ws/"+id); got == "" {
 		t.Fatal("branch was not pushed to the remote")
 	}
@@ -629,13 +635,81 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	out = e.wsOK("initiative", "reopen", id2)
 	contains(t, out, "3 veredicto(s) archivados")
 	must(t, os.Remove(filepath.Join(e.root, "judge-fail")))
+	// a reopen is a spec change: nothing can be judged or merged until a human commits it
+	contains(t, e.wsFail("judge", "run", id2), "difiere de lo commiteado")
+	contains(t, e.wsFail("gate", id2), "difiere de lo commiteado")
+	e.commitMeta("reopen " + id2)
+	// a previous judge's own observations are removed before each round
+	must(t, os.MkdirAll(filepath.Join(e.dir, ".ws", "judge-evidence"), 0o755))
+	must(t, os.WriteFile(filepath.Join(e.dir, ".ws", "judge-evidence", "marker.txt"), []byte("old"), 0o644))
 	contains(t, e.wsOK("judge", "run", id2), "VERDICT: PASS (ronda 1)")
+	// lib has neither runtime verification nor acceptance commands: PR without auto-merge.
+	// (First the earlier api PR "merges", so the dependent api verifies green on its base branch.)
+	e.git(api, "merge", "-q", "--ff-only", "ws/"+id)
+	e.commitMeta("judged " + id2)
+	ghBefore, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
+	out = e.wsOK("ship", id2, "--auto-merge")
+	contains(t, out, "sin auto-merge: lib no tiene(n) evidencia runtime")
+	ghAfter, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
+	if newCalls := string(ghAfter[len(ghBefore):]); !strings.Contains(newCalls, "pr create") || strings.Contains(newCalls, "pr merge") {
+		t.Fatalf("expected a PR without auto-merge, gh calls:\n%s", newCalls)
+	}
 	if archived, _ := filepath.Glob(filepath.Join(e.dir, "initiatives", id2, "verdicts", "archive-*", "round-3.md")); len(archived) != 1 {
 		t.Fatal("reopen must archive earlier verdicts")
 	}
 	if leaks, err := os.ReadFile(filepath.Join(e.root, "leak.log")); err == nil {
 		t.Fatalf("earlier claims were readable by the judge:\n%s", leaks)
 	}
+
+	// fuzzers that drive the running app: the app is started from verify; a reproduction
+	// env (seed) printed as WS_REPRO_ENV is pinned in the acceptance check; exit 2 means the
+	// fuzzer itself broke and must not open an initiative
+	e.editManifest(`grep -q "hola ana" "$WS_EVIDENCE_DIR/hello.txt"`, `grep -q "hola ana" "$WS_EVIDENCE_DIR/hello.txt"
+    fuzz:
+      - name: ui
+        server: true
+        run: "curl -s --noproxy '*' \"$WS_BASE_URL/hello\" | grep -q hola && echo 'WS_REPRO_ENV: WS_FUZZ_SEED=42' && echo '✗ pageerror: boom' && exit 1"
+      - name: broken
+        server: true
+        run: "echo 'ReferenceError in fuzzer' && exit 2"`)
+	e.commitMeta("fuzz config")
+	out = e.wsFail("fuzz", "api")
+	contains(t, out, "falla → iniciativa")
+	contains(t, out, "el fuzzer falló por un error propio (exit 2), no se abre iniciativa")
+	all, _ := initiative.List(m)
+	var fuzzed *initiative.Initiative
+	for _, x := range all {
+		if x.Source == initiative.SourceFuzz {
+			fuzzed = x
+		}
+	}
+	if fuzzed == nil || len(fuzzed.Accept) != 1 || !fuzzed.Accept[0].Server || fuzzed.Accept[0].Env["WS_FUZZ_SEED"] != "42" {
+		t.Fatalf("UI fuzz reproduction must be pinned with server and seed: %+v", fuzzed)
+	}
+	for _, x := range all {
+		if strings.Contains(x.ID, "broken") {
+			t.Fatalf("a broken fuzzer must not open an initiative: %s", x.ID)
+		}
+	}
+	// removing the acceptance command (any tool) is caught against the committed spec
+	metaPath := filepath.Join(fuzzed.Dir, "initiative.yaml")
+	origMeta, _ := os.ReadFile(metaPath)
+	var kept []string
+	skip := false
+	for _, l := range strings.Split(string(origMeta), "\n") {
+		if strings.HasPrefix(l, "accept:") {
+			skip = true
+			continue
+		}
+		if skip && strings.HasPrefix(l, " ") {
+			continue
+		}
+		skip = false
+		kept = append(kept, l)
+	}
+	must(t, os.WriteFile(metaPath, []byte(strings.Join(kept, "\n")), 0o644))
+	contains(t, e.wsFail("judge", "packet", fuzzed.ID), "difiere de lo commiteado")
+	must(t, os.WriteFile(metaPath, origMeta, 0o644))
 }
 
 func TestOuterLoopFuzzToAutoMerge(t *testing.T) {

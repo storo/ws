@@ -10,7 +10,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/storo/ws/internal/gitx"
 	"github.com/storo/ws/internal/run"
@@ -22,10 +25,22 @@ var templates embed.FS
 // rename maps template names that cannot be stored verbatim in the module.
 var rename = map[string]string{"gitignore": ".gitignore"}
 
+func yamlScalar(s string) string {
+	b, err := yaml.Marshal(s)
+	if err != nil {
+		return strconv.Quote(s)
+	}
+	return strings.TrimRight(string(b), "\n")
+}
+
 // Init writes the templates into dir without overwriting existing files.
 func Init(dir, name string, out io.Writer) error {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		name = filepath.Base(dir)
+	}
+	if strings.ContainsAny(name, "\n\r") {
+		return fmt.Errorf("el nombre del workspace no puede tener saltos de línea")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -51,7 +66,11 @@ func Init(dir, name string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		content := strings.ReplaceAll(string(raw), "{{NAME}}", name)
+		value := name
+		if strings.HasSuffix(rel, ".yaml") || strings.HasSuffix(rel, ".yml") {
+			value = yamlScalar(name) // a name like "a: b #c" must not break ws.yaml
+		}
+		content := strings.ReplaceAll(string(raw), "{{NAME}}", value)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}

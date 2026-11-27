@@ -51,7 +51,9 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 			if len(p.Fuzz) == 0 || !gitx.IsRepo(dir) {
 				continue
 			}
-			if dirty, _ := gitx.Dirty(dir); dirty {
+			if dirty, err := gitx.Dirty(dir); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			} else if dirty {
 				return nil, fmt.Errorf("%s tiene cambios locales: el fuzz post-release corre sobre la rama base limpia", name)
 			}
 			if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
@@ -109,7 +111,10 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 		return result(initiative.StatusNeedsHuman, err.Error())
 	}
 	timeout := run.ParseTimeout(m.Agent.Timeout, 45*time.Minute)
-	feedback, _ := judge.LastDefects(in)
+	feedback, err := judge.LastDefects(in)
+	if err != nil {
+		return result(initiative.StatusNeedsHuman, "no se pudieron leer los defectos del último veredicto: "+err.Error())
+	}
 	for {
 		fixed := false
 		for attempt := 1; attempt <= maxFixAttempts; attempt++ {
@@ -145,7 +150,9 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 		if in.Status == initiative.StatusNeedsHuman {
 			return Outcome{ID: in.ID, Status: in.Status, Detail: fmt.Sprintf("%d FAIL del juez: veredictos en %s", m.Agent.MaxJudgeRounds, rel(m.Root, in.VerdictsDir()))}
 		}
-		feedback, _ = judge.LastDefects(in)
+		if feedback, err = judge.LastDefects(in); err != nil {
+			return result(initiative.StatusNeedsHuman, "no se pudieron leer los defectos del último veredicto: "+err.Error())
+		}
 	}
 	// A PASS verdict against a dirty tree is impossible here: commitScope ran before the packet.
 	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip, VerifiedAndJudgedInProcess: true}, out); err != nil {
@@ -202,7 +209,9 @@ func Start(m *manifest.Manifest, in *initiative.Initiative) error {
 		if cur == p.Branch {
 			continue
 		}
-		if dirty, _ := gitx.Dirty(dir); dirty {
+		if dirty, err := gitx.Dirty(dir); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		} else if dirty {
 			return fmt.Errorf("%s (dependiente) está en %q con cambios locales: debe volver a %q para verificar la iniciativa", name, cur, p.Branch)
 		}
 		if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
@@ -246,7 +255,9 @@ func deterministic(m *manifest.Manifest, in *initiative.Initiative, out io.Write
 	}
 	for _, name := range scope {
 		p, _ := m.Project(name)
-		if dirty, _ := gitx.Dirty(m.Dir(p)); dirty {
+		if dirty, err := gitx.Dirty(m.Dir(p)); err != nil {
+			fmt.Fprintf(&b, "%s: %v\n", name, err)
+		} else if dirty {
 			fmt.Fprintf(&b, "%s quedó con cambios sin commitear fuera del alcance de la iniciativa\n", name)
 		}
 	}

@@ -371,6 +371,63 @@ func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Proje
 	return nil
 }
 
+// RunWithApp runs a command with the project's app started from its verify config (used by
+// UI fuzzers and their acceptance re-runs). The app must not be running already.
+func RunWithApp(m *manifest.Manifest, p *manifest.Project, line string, extra map[string]string, timeout time.Duration) (run.Result, error) {
+	v := p.Verify
+	if v == nil || v.Start == "" || v.BaseURL == "" {
+		return run.Result{}, fmt.Errorf("%s: se necesita verify.start y verify.base_url para levantar la app", p.Name)
+	}
+	dir := m.Dir(p)
+	tmp, err := os.MkdirTemp("", "ws-app-")
+	if err != nil {
+		return run.Result{}, err
+	}
+	defer os.RemoveAll(tmp)
+	env := map[string]string{"WS_PROJECT": p.Name, "WS_ROOT": m.Root, "WS_BASE_URL": v.BaseURL, "WS_EVIDENCE_DIR": tmp}
+	for k, val := range v.Env {
+		env[k] = val
+	}
+	if v.FeatureMap != "" {
+		fm, err := LoadFeatureMap(filepath.Join(dir, filepath.FromSlash(v.FeatureMap)))
+		if err != nil {
+			return run.Result{}, err
+		}
+		b, _ := json.Marshal(fm)
+		fmJSON := filepath.Join(tmp, "feature-map.json")
+		if err := os.WriteFile(fmJSON, b, 0o644); err != nil {
+			return run.Result{}, err
+		}
+		env["WS_FEATURE_MAP"] = fmJSON
+	}
+	if v.ReadyURL != "" && responds(v.ReadyURL) {
+		return run.Result{}, fmt.Errorf("otro proceso ya responde en %s: deténlo antes de correr contra la app", v.ReadyURL)
+	}
+	srv, err := startServer(v.Start, dir, env, filepath.Join(tmp, "server.log"))
+	if err != nil {
+		return run.Result{}, fmt.Errorf("no arrancó `%s`: %w", v.Start, err)
+	}
+	defer srv.stop()
+	if v.ReadyURL != "" {
+		if err := srv.waitReady(v.ReadyURL, run.ParseTimeout(v.ReadyTimeout, defaultReady)); err != nil {
+			log, _ := os.ReadFile(filepath.Join(tmp, "server.log"))
+			return run.Result{}, fmt.Errorf("%v\n%s", err, run.Tail(string(log), 20))
+		}
+	}
+	for k, val := range extra {
+		env[k] = val
+	}
+	r := run.Shell(line, run.Opts{Dir: dir, Env: env, Timeout: timeout})
+	if srv.exited() {
+		log, _ := os.ReadFile(filepath.Join(tmp, "server.log"))
+		r.Output += "\n\nws: la app terminó durante la ejecución (server.log):\n" + run.Tail(string(log), 30)
+		if r.ExitCode == 0 {
+			r.ExitCode = 1
+		}
+	}
+	return r, nil
+}
+
 type server struct {
 	done chan error
 	stop func()

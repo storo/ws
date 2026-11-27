@@ -16,7 +16,7 @@ Reglas de operación:
 2. **Limpia los patrones viejos**: el agente copia lo que ya existe. Una regla nueva se activa con el código ya corregido.
 3. **Prohíbe lo que requiere matiz** en vez de revisarlo caso a caso.
 4. **Nada de comentarios que justifican atajos** (ver `docs/rule-examples/no-justifying-comments.yaml`).
-5. **Gasta tokens en verificación**: runtime, tests de propiedades, fuzzing; TLA+/Lean donde el flujo lo amerite (decláralos como `checks`).
+5. **Gasta tokens en verificación**: runtime, tests de propiedades, fuzzing (`verify/fuzz.mjs` recorre la app como un usuario impredecible); TLA+/Lean donde el flujo lo amerite (decláralos como `checks`).
 6. **Arregla el inner loop antes de automatizar el outer loop** (`ws loop`): automatizar un loop que produce slop solo produce más slop.
 
 ## Flujo

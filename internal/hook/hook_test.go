@@ -70,6 +70,14 @@ func TestBashGuardIsPathAware(t *testing.T) {
 		{root, "ws check --affected && ws verify a", false},
 		{root, "cp a.go rules/no-x/fixtures/bad/a.go", false},
 		{root, "git log --oneline | head", false},
+		{root, "git commit -am x", true},
+		{root, "git -C projects/api push origin HEAD", true},
+		{api, "git add -A && git status", true},
+		{api, "git reset --hard HEAD~1", true},
+		{root, "env -u CLAUDECODE ws initiative reopen a", true},
+		{root, "ws initiative lock a", true},
+		{api, "git status && git diff HEAD", false},
+		{root, "ws initiative commit a", false},
 	}
 	for _, c := range cases {
 		got := pre(t, m, "Bash", c.cwd, map[string]any{"command": c.cmd}) == ExitBlock

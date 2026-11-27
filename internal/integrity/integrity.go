@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/storo/ws/internal/manifest"
 	"github.com/storo/ws/internal/rules"
@@ -180,26 +181,86 @@ func open(aead cipher.AEAD, data []byte) ([]byte, error) {
 	return aead.Open(nil, data[:aead.NonceSize()], data[aead.NonceSize():], nil)
 }
 
-// Hide encrypts every earlier claim and removes the plaintext. The returned function restores
-// them; if the process dies first, the next ws command restores them (see Restore).
+type judgeLock struct {
+	PID     int       `json:"pid"`
+	Started time.Time `json:"started"`
+}
+
+func lockFile(root string) string { return filepath.Join(root, ".ws", "judge.lock") }
+
+// lockHolder returns the live process holding the judge lock, or 0 when the lock is free or stale.
+func lockHolder(root string) int {
+	raw, err := os.ReadFile(lockFile(root))
+	if err != nil {
+		return 0
+	}
+	var l judgeLock
+	if json.Unmarshal(raw, &l) != nil || l.PID <= 0 {
+		return 0
+	}
+	if l.PID != os.Getpid() && pidAlive(l.PID) {
+		return l.PID
+	}
+	if l.PID == os.Getpid() {
+		return l.PID
+	}
+	return 0
+}
+
+// Hide encrypts every earlier claim and removes the plaintext, holding .ws/judge.lock while the
+// judge works so no concurrent ws command restores them mid-review. The returned function
+// restores them and releases the lock; if the process dies first, the next ws command finds a
+// stale lock and restores (see Restore).
 func Hide(root string) (func() error, error) {
-	if err := Restore(root); err != nil {
+	if pid := lockHolder(root); pid != 0 && pid != os.Getpid() {
+		return nil, fmt.Errorf("hay otro juez en curso (pid %d): espera a que termine", pid)
+	}
+	if err := restore(root); err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Dir(lockFile(root)), 0o755); err != nil {
+		return nil, err
+	}
+	os.Remove(lockFile(root)) // stale or our own
+	lf, err := os.OpenFile(lockFile(root), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("no se pudo tomar el lock del juez: %w", err)
+	}
+	b, _ := json.Marshal(judgeLock{PID: os.Getpid(), Started: time.Now().UTC()})
+	_, werr := lf.Write(b)
+	lf.Close()
+	if werr != nil {
+		return nil, werr
+	}
+	release := func() error {
+		err := restore(root)
+		if err == nil {
+			os.Remove(lockFile(root))
+		}
+		return err
+	}
+	if _, err := hide(root); err != nil {
+		os.Remove(lockFile(root))
+		return nil, err
+	}
+	return release, nil
+}
+
+func hide(root string) (bool, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
-		return nil, err
+		return false, err
 	}
 	aead, err := newGCM(key)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	suffix := make([]byte, 6)
 	rand.Read(suffix)
 	relDir := ".ws/hidden-" + hex.EncodeToString(suffix)
 	dir := filepath.Join(root, filepath.FromSlash(relDir))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return false, err
 	}
 	paths := claimPaths(root)
 	var index []hiddenEntry
@@ -229,37 +290,49 @@ func Hide(root string) (func() error, error) {
 		})
 		if err != nil {
 			os.RemoveAll(dir)
-			return nil, fmt.Errorf("no se pudo cifrar %s para ocultarlo al juez: %w", claim, err)
+			return false, fmt.Errorf("no se pudo cifrar %s para ocultarlo al juez: %w", claim, err)
 		}
 	}
 	idx, _ := json.Marshal(index)
 	blob, err := seal(aead, idx)
 	if err != nil {
 		os.RemoveAll(dir)
-		return nil, err
+		return false, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "index.bin"), blob, 0o600); err != nil {
 		os.RemoveAll(dir)
-		return nil, err
+		return false, err
 	}
 	st, _ := json.Marshal(hiddenState{Dir: relDir, Key: hex.EncodeToString(key)})
 	if err := os.WriteFile(hiddenFile(root), st, 0o600); err != nil {
 		os.RemoveAll(dir)
-		return nil, err
+		return false, err
 	}
 	// Only now, with everything recoverable, remove the plaintext.
 	for _, claim := range paths {
 		if err := os.RemoveAll(filepath.Join(root, filepath.FromSlash(claim))); err != nil {
-			_ = Restore(root)
-			return nil, fmt.Errorf("no se pudo ocultar %s al juez: %w", claim, err)
+			_ = restore(root)
+			return false, fmt.Errorf("no se pudo ocultar %s al juez: %w", claim, err)
 		}
 	}
-	return func() error { return Restore(root) }, nil
+	return true, nil
 }
 
-// Restore decrypts claims hidden by Hide (also after a crash). Files recreated while hidden
-// are kept: newer content wins. It is a no-op when nothing is hidden.
+// Restore decrypts claims hidden by an interrupted judge run. It does nothing while a live
+// judge holds the lock, so a concurrent ws command never undoes the judge's blindness.
 func Restore(root string) error {
+	if lockHolder(root) != 0 {
+		return nil
+	}
+	if err := restore(root); err != nil {
+		return err
+	}
+	os.Remove(lockFile(root)) // stale lock of a dead judge
+	return nil
+}
+
+// restore decrypts hidden claims. Files recreated while hidden are kept: newer content wins.
+func restore(root string) error {
 	raw, err := os.ReadFile(hiddenFile(root))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

@@ -96,6 +96,9 @@ type Fuzz struct {
 	Name    string `yaml:"name"`
 	Run     string `yaml:"run"`
 	Timeout string `yaml:"timeout,omitempty"`
+	// Server starts the app with the project's verify config (start, ready_url, base_url,
+	// feature_map) around the command, for fuzzers that drive the running app like a user.
+	Server bool `yaml:"server,omitempty"`
 }
 
 // Find walks up from dir until it finds ws.yaml.
@@ -261,6 +264,9 @@ func (m *Manifest) Validate() error {
 		for _, f := range p.Fuzz {
 			if f.Name == "" || strings.TrimSpace(f.Run) == "" {
 				errs = append(errs, fmt.Sprintf("proyecto %q: cada fuzz necesita name y run", p.Name))
+			}
+			if f.Server && (p.Verify == nil || p.Verify.Start == "" || p.Verify.BaseURL == "") {
+				errs = append(errs, fmt.Sprintf("proyecto %q: fuzz %q con server: true requiere verify.start y verify.base_url", p.Name, f.Name))
 			}
 		}
 	}

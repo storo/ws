@@ -1,6 +1,7 @@
 package integrity
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,13 +61,36 @@ func TestHideRestoreAndCrashRecovery(t *testing.T) {
 		t.Fatal("restore incomplete")
 	}
 
-	// Simulated crash: Hide without restore; the next Restore (run by every ws command) recovers.
+	// A live judge in another process holds the lock: concurrent ws commands must not restore,
+	// and a second judge must not start.
 	if _, err := Hide(root); err != nil {
 		t.Fatal(err)
 	}
+	other := exec.Command("sleep", "30")
+	if err := other.Start(); err != nil {
+		t.Skip("sleep not available")
+	}
+	defer other.Process.Kill()
+	setLockPID(t, root, other.Process.Pid)
+	if err := Restore(root); err != nil {
+		t.Fatal(err)
+	}
+	if exists(filepath.Join(root, "initiatives/a/verdicts/round-1.md")) {
+		t.Fatal("a concurrent ws command restored claims while a live judge holds the lock")
+	}
+	if _, err := Hide(root); err == nil || !strings.Contains(err.Error(), "otro juez en curso") {
+		t.Fatalf("a second judge must not start while one is running: %v", err)
+	}
+
+	// Simulated crash: the judge process died holding the lock; the next Restore recovers.
+	other.Process.Kill()
+	other.Wait()
 	write(t, root, ".ws/judge/a/round-2.json", "new") // created while hidden
 	if err := Restore(root); err != nil {
 		t.Fatal(err)
+	}
+	if exists(filepath.Join(root, ".ws/judge.lock")) {
+		t.Error("stale lock not released")
 	}
 	for _, rel := range []string{"initiatives/a/verdicts/round-1.md", ".ws/judge/a/round-1.json", ".ws/judge/a/round-2.json", "initiatives/a/evidence/api/evidence.json"} {
 		if !exists(filepath.Join(root, rel)) {
@@ -123,5 +147,13 @@ func TestConfigHashAndUncommitted(t *testing.T) {
 	}
 	if !reflect.DeepEqual(dirty, []string{"rules/a.yaml", "verify/web.mjs"}) {
 		t.Fatalf("dirty = %v", dirty)
+	}
+}
+
+func setLockPID(t *testing.T, root string, pid int) {
+	t.Helper()
+	b := []byte(fmt.Sprintf(`{"pid":%d,"started":"2026-01-01T00:00:00Z"}`, pid))
+	if err := os.WriteFile(filepath.Join(root, ".ws", "judge.lock"), b, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

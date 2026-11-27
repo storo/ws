@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
 )
 
 const (
@@ -41,9 +43,12 @@ var ValidStatuses = []string{StatusOpen, StatusInProgress, StatusVerified, Statu
 // Accept is a deterministic acceptance command: it must exit 0 in the project before the
 // gate opens. Fuzz findings get their reproduction here, so a fix is proven, not claimed.
 type Accept struct {
-	Project string `yaml:"project" json:"project"`
-	Run     string `yaml:"run" json:"run"`
-	Timeout string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Project string            `yaml:"project" json:"project"`
+	Run     string            `yaml:"run" json:"run"`
+	Timeout string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	Env     map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
+	// Server runs the command with the app started from the project's verify config.
+	Server bool `yaml:"server,omitempty" json:"server,omitempty"`
 }
 
 type Initiative struct {
@@ -58,9 +63,12 @@ type Initiative struct {
 	Accept    []Accept `yaml:"accept,omitempty" json:"accept,omitempty"`
 	// RequirementSHA locks requirement.md: set when the requirement is given at creation or by
 	// a human with `ws initiative lock`. Any later change blocks judging and the gate.
-	RequirementSHA string            `yaml:"requirement_sha,omitempty" json:"requirement_sha,omitempty"`
-	Created        time.Time         `yaml:"created" json:"created"`
-	PRs            map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
+	RequirementSHA string `yaml:"requirement_sha,omitempty" json:"requirement_sha,omitempty"`
+	// Reopened counts human reopenings after needs-human. It is part of the spec, so a reopen
+	// keeps the gate closed until a human commits it.
+	Reopened int               `yaml:"reopened,omitempty" json:"reopened,omitempty"`
+	Created  time.Time         `yaml:"created" json:"created"`
+	PRs      map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
 
 	Dir string `yaml:"-" json:"-"`
 }
@@ -164,7 +172,80 @@ Cada criterio debe ser observable (un comando, una pantalla, un dato). El juez l
 		}
 		in.RequirementSHA = sha(req)
 	}
-	return in, in.Save()
+	if err := in.Save(); err != nil {
+		return nil, err
+	}
+	// The spec is committed at birth: from then on, any change to the requirement, acceptance
+	// commands, projects or lock shows up as uncommitted and closes the gate.
+	return in, in.CommitSpec(m.Root, fmt.Sprintf("ws(%s): nueva iniciativa", in.ID))
+}
+
+func (i *Initiative) specPaths() []string {
+	return []string{"initiatives/" + i.ID + "/" + MetaFile, "initiatives/" + i.ID + "/" + RequirementFile}
+}
+
+// CommitSpec commits initiative.yaml and requirement.md to the meta-repo.
+func (i *Initiative) CommitSpec(root, msg string) error {
+	paths := i.specPaths()
+	add := run.Exec(run.Opts{Dir: root}, "git", append([]string{"add", "--"}, paths...)...)
+	if !add.OK() {
+		return fmt.Errorf("meta-repo: git add de la iniciativa: %s", strings.TrimSpace(add.Output))
+	}
+	if r := run.Exec(run.Opts{Dir: root}, "git", append([]string{"diff", "--cached", "--quiet", "--"}, paths...)...); r.ExitCode != 1 {
+		return nil
+	}
+	c := run.Exec(run.Opts{Dir: root}, "git", append([]string{"commit", "-m", msg, "--"}, paths...)...)
+	if !c.OK() {
+		return fmt.Errorf("meta-repo: no se pudo commitear la iniciativa (%s): %s", i.ID, strings.TrimSpace(c.Output))
+	}
+	return nil
+}
+
+// spec is the part of an initiative that defines what is judged; status and PR URLs are not.
+type spec struct {
+	ID, Title, Branch, Source, DedupeKey, RequirementSHA string
+	Projects                                             []string
+	Accept                                               []Accept
+	Auto                                                 bool
+	Reopened                                             int
+}
+
+func (i *Initiative) spec() spec {
+	return spec{i.ID, i.Title, i.Branch, i.Source, i.DedupeKey, i.RequirementSHA, i.Projects, i.Accept, i.Auto, i.Reopened}
+}
+
+// SpecCommitted proves that requirement.md and the spec fields of initiative.yaml are exactly
+// what is committed in the meta-repo (HEAD). Editing them through any tool, or a reopen/lock
+// a human has not committed, keeps the gate closed.
+func (i *Initiative) SpecCommitted(root string) error {
+	show := func(rel string) (string, bool) {
+		r := run.Exec(run.Opts{Dir: root}, "git", "show", "HEAD:"+rel)
+		return r.Stdout, r.OK()
+	}
+	paths := i.specPaths()
+	committedReq, ok := show(paths[1])
+	if !ok {
+		return fmt.Errorf("%s no está commiteado en el meta-repo: commitéalo (git add/commit) tras revisarlo", paths[1])
+	}
+	req, err := i.Requirement()
+	if err != nil {
+		return err
+	}
+	if committedReq != req {
+		return fmt.Errorf("%s difiere de lo commiteado en el meta-repo: el requerimiento no se reescribe sin que un humano lo revise y commitee", paths[1])
+	}
+	committedMeta, ok := show(paths[0])
+	if !ok {
+		return fmt.Errorf("%s no está commiteado en el meta-repo", paths[0])
+	}
+	var c Initiative
+	if err := yaml.Unmarshal([]byte(committedMeta), &c); err != nil {
+		return fmt.Errorf("%s commiteado es inválido: %w", paths[0], err)
+	}
+	if !reflect.DeepEqual(c.spec(), i.spec()) {
+		return fmt.Errorf("%s difiere de lo commiteado (proyectos, criterios de aceptación, lock del requerimiento o reapertura): un humano debe revisarlo y commitearlo", paths[0])
+	}
+	return nil
 }
 
 func (i *Initiative) Save() error {
@@ -306,6 +387,12 @@ func validateAccept(m *manifest.Manifest, projects []string, acc []Accept) error
 		if strings.TrimSpace(a.Run) == "" {
 			return fmt.Errorf("criterio de aceptación de %s sin comando", a.Project)
 		}
+		if a.Server {
+			p, _ := m.Project(a.Project)
+			if p.Verify == nil || p.Verify.Start == "" || p.Verify.BaseURL == "" {
+				return fmt.Errorf("criterio de aceptación con server para %s requiere verify.start y verify.base_url", a.Project)
+			}
+		}
 		if a.Timeout != "" {
 			if _, err := time.ParseDuration(a.Timeout); err != nil {
 				return fmt.Errorf("criterio de aceptación de %s: timeout inválido %q", a.Project, a.Timeout)
@@ -324,7 +411,16 @@ func (i *Initiative) RequirementHash() (string, error) {
 	h := sha256.New()
 	io.WriteString(h, req)
 	for _, a := range i.Accept {
-		io.WriteString(h, "\x00"+a.Project+"\x00"+a.Run+"\x00"+a.Timeout)
+		io.WriteString(h, fmt.Sprintf("\x00%s\x00%s\x00%s\x00%v\x00%v", a.Project, a.Run, a.Timeout, a.Server, sortedEnv(a.Env)))
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16], nil
+}
+
+func sortedEnv(env map[string]string) []string {
+	var out []string
+	for k, v := range env {
+		out = append(out, k+"="+v)
+	}
+	sort.Strings(out)
+	return out
 }

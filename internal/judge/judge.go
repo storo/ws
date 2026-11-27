@@ -161,6 +161,9 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 	if err := in.CheckRequirement(); err != nil {
 		return "", 0, err
 	}
+	if err := in.SpecCommitted(m.Root); err != nil {
+		return "", 0, err
+	}
 	vs, err := Verdicts(in)
 	if err != nil {
 		return "", 0, err
@@ -409,6 +412,10 @@ func Run(m *manifest.Manifest, in *initiative.Initiative, command string, timeou
 		return Verdict{}, err
 	}
 	fmt.Fprintf(stderr, "· juez ciego ronda %d (proceso nuevo, WS_ROLE=judge, veredictos y evidencia previos ocultos)…\n", round)
+	// Each round observes for itself: a previous judge's runtime evidence must not be readable.
+	if err := os.RemoveAll(filepath.Join(m.Root, ".ws", "judge-evidence")); err != nil {
+		return Verdict{}, err
+	}
 	restore, err := integrity.Hide(m.Root)
 	if err != nil {
 		return Verdict{}, err
@@ -473,5 +480,6 @@ func Reopen(in *initiative.Initiative) (int, error) {
 		}
 	}
 	in.Status = initiative.StatusInProgress
+	in.Reopened++ // spec change: the gate stays closed until a human commits the reopen
 	return len(vs), in.Save()
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/storo/ws/internal/manifest"
 	"github.com/storo/ws/internal/rules"
 	"github.com/storo/ws/internal/run"
+	"github.com/storo/ws/internal/verify"
 )
 
 const defaultCheckTimeout = 20 * time.Minute
@@ -151,10 +152,25 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				if o.Verbose != nil {
 					fmt.Fprintf(o.Verbose, "· %s: aceptación (%s)\n", name, a.Run)
 				}
-				r := run.Shell(a.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(a.Timeout, defaultCheckTimeout), Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
-				cr := CheckResult{Name: "aceptación", Layer: "accept", Command: a.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
+				env := map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}
+				for k, v := range a.Env {
+					env[k] = v
+				}
+				timeout := run.ParseTimeout(a.Timeout, defaultCheckTimeout)
+				var r run.Result
+				var startErr error
+				if a.Server {
+					r, startErr = verify.RunWithApp(m, p, a.Run, env, timeout)
+				} else {
+					r = run.Shell(a.Run, run.Opts{Dir: dir, Timeout: timeout, Env: env})
+				}
+				cr := CheckResult{Name: "aceptación", Layer: "accept", Command: a.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK() && startErr == nil}
 				if r.Err != nil {
 					cr.Error = r.Err.Error()
+				}
+				if startErr != nil {
+					cr.Error = startErr.Error()
+					cr.ExitCode = -1
 				}
 				if !cr.OK {
 					cr.OutputTail = run.Tail(r.Output, 60)
