@@ -4,8 +4,11 @@ package initiative
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,7 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/voidlab/ws/internal/manifest"
+	"github.com/storo/ws/internal/manifest"
 )
 
 const (
@@ -35,19 +38,28 @@ const (
 
 var ValidStatuses = []string{StatusOpen, StatusInProgress, StatusVerified, StatusShipped, StatusNeedsHuman}
 
-type Initiative struct {
-	ID        string            `yaml:"id"`
-	Title     string            `yaml:"title"`
-	Projects  []string          `yaml:"projects"`
-	Branch    string            `yaml:"branch"`
-	Status    string            `yaml:"status"`
-	Source    string            `yaml:"source"`
-	Auto      bool              `yaml:"auto,omitempty"`
-	DedupeKey string            `yaml:"dedupe_key,omitempty"`
-	Created   time.Time         `yaml:"created"`
-	PRs       map[string]string `yaml:"prs,omitempty"`
+// Accept is a deterministic acceptance command: it must exit 0 in the project before the
+// gate opens. Fuzz findings get their reproduction here, so a fix is proven, not claimed.
+type Accept struct {
+	Project string `yaml:"project" json:"project"`
+	Run     string `yaml:"run" json:"run"`
+	Timeout string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+}
 
-	Dir string `yaml:"-"`
+type Initiative struct {
+	ID        string            `yaml:"id" json:"id"`
+	Title     string            `yaml:"title" json:"title"`
+	Projects  []string          `yaml:"projects" json:"projects"`
+	Branch    string            `yaml:"branch" json:"branch"`
+	Status    string            `yaml:"status" json:"status"`
+	Source    string            `yaml:"source" json:"source"`
+	Auto      bool              `yaml:"auto,omitempty" json:"auto"`
+	DedupeKey string            `yaml:"dedupe_key,omitempty" json:"dedupe_key,omitempty"`
+	Accept    []Accept          `yaml:"accept,omitempty" json:"accept,omitempty"`
+	Created   time.Time         `yaml:"created" json:"created"`
+	PRs       map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
+
+	Dir string `yaml:"-" json:"-"`
 }
 
 func Root(m *manifest.Manifest) string { return filepath.Join(m.Root, "initiatives") }
@@ -84,6 +96,7 @@ type NewOptions struct {
 	Source      string
 	Auto        bool
 	DedupeKey   string
+	Accept      []Accept
 	Now         time.Time
 }
 
@@ -98,6 +111,9 @@ func New(m *manifest.Manifest, o NewOptions) (*Initiative, error) {
 		if _, ok := m.Project(p); !ok {
 			return nil, fmt.Errorf("proyecto %q no existe en ws.yaml", p)
 		}
+	}
+	if err := validateAccept(m, o.Projects, o.Accept); err != nil {
+		return nil, err
 	}
 	if o.Now.IsZero() {
 		o.Now = time.Now()
@@ -115,7 +131,7 @@ func New(m *manifest.Manifest, o NewOptions) (*Initiative, error) {
 	}
 	in := &Initiative{
 		ID: id, Title: o.Title, Projects: manifest.Union(o.Projects), Branch: "ws/" + id,
-		Status: StatusOpen, Source: o.Source, Auto: o.Auto, DedupeKey: o.DedupeKey,
+		Status: StatusOpen, Source: o.Source, Auto: o.Auto, DedupeKey: o.DedupeKey, Accept: o.Accept,
 		Created: o.Now.UTC().Truncate(time.Second), Dir: filepath.Join(Root(m), id),
 	}
 	if err := os.MkdirAll(in.Dir, 0o755); err != nil {
@@ -177,6 +193,9 @@ func Load(m *manifest.Manifest, id string) (*Initiative, error) {
 			return nil, fmt.Errorf("iniciativa %s referencia el proyecto %q, que no está en ws.yaml", id, p)
 		}
 	}
+	if err := validateAccept(m, in.Projects, in.Accept); err != nil {
+		return nil, fmt.Errorf("iniciativa %s: %w", id, err)
+	}
 	return &in, nil
 }
 
@@ -222,4 +241,42 @@ func (i *Initiative) RequirementIsFilled() error {
 		return fmt.Errorf("%s todavía es la plantilla: escribe el requerimiento verbatim y criterios de aceptación", i.RequirementPath())
 	}
 	return nil
+}
+
+func validateAccept(m *manifest.Manifest, projects []string, acc []Accept) error {
+	in := map[string]bool{}
+	for _, p := range projects {
+		in[p] = true
+	}
+	for _, a := range acc {
+		if _, ok := m.Project(a.Project); !ok {
+			return fmt.Errorf("criterio de aceptación para el proyecto %q, que no existe", a.Project)
+		}
+		if !in[a.Project] {
+			return fmt.Errorf("criterio de aceptación para %q, que no es un proyecto de la iniciativa", a.Project)
+		}
+		if strings.TrimSpace(a.Run) == "" {
+			return fmt.Errorf("criterio de aceptación de %s sin comando", a.Project)
+		}
+		if a.Timeout != "" {
+			if _, err := time.ParseDuration(a.Timeout); err != nil {
+				return fmt.Errorf("criterio de aceptación de %s: timeout inválido %q", a.Project, a.Timeout)
+			}
+		}
+	}
+	return nil
+}
+
+// RequirementHash identifies the exact requirement and acceptance commands a verdict was given for.
+func (i *Initiative) RequirementHash() (string, error) {
+	req, err := i.Requirement()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	io.WriteString(h, req)
+	for _, a := range i.Accept {
+		io.WriteString(h, "\x00"+a.Project+"\x00"+a.Run+"\x00"+a.Timeout)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }

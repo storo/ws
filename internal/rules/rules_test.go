@@ -54,10 +54,20 @@ func TestExtractImports(t *testing.T) {
 			t.Errorf("ts imports %v missing %q", got, want)
 		}
 	}
-	pySrc := "import os\nfrom app.db import x\n"
+	pySrc := "import os\nfrom app.db import x\nimport json, forbidden.mod as fm  # comment\n"
 	got = specs(ExtractImports("a.py", pySrc))
-	if !contains(got, "os") || !contains(got, "app.db") {
-		t.Errorf("py imports %v", got)
+	for _, want := range []string{"os", "app.db", "json", "forbidden.mod"} {
+		if !contains(got, want) {
+			t.Errorf("py imports %v missing %q", got, want)
+		}
+	}
+	if contains(got, "fm") || contains(got, "comment") {
+		t.Errorf("py alias/comment parsed as import: %v", got)
+	}
+	tpl := "const m = await import(`../main/db`);\nconst n = import(`./x/${name}`);\n"
+	got = specs(ExtractImports("src/r/a.ts", tpl))
+	if !contains(got, "../main/db") || len(got) != 1 {
+		t.Errorf("template literal imports = %v (want only the static one)", got)
 	}
 	if n := len(ExtractImports("a.txt", "import x from 'y'")); n != 0 {
 		t.Errorf("unknown extension should yield no imports, got %d", n)

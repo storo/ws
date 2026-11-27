@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/manifest"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/manifest"
 )
 
 // Sync clones missing projects and fetches/fast-forwards existing ones.
@@ -109,7 +109,7 @@ type Affected struct {
 	Changed map[string][]string `json:"changed"`
 	// Dependents are projects not changed themselves but depending on a changed one.
 	Dependents []string `json:"dependents"`
-	// All = changed ∪ dependents, in dependency order.
+	// All = changed ∪ dependents (cloned or not), in dependency order.
 	All []string `json:"all"`
 	// Missing are declared projects that are not cloned (run `ws sync`).
 	Missing []string `json:"missing,omitempty"`
@@ -156,16 +156,9 @@ func ComputeAffected(m *manifest.Manifest) *Affected {
 			a.Dependents = append(a.Dependents, d)
 		}
 	}
-	all := manifest.Union(changed, a.Dependents)
-	// Dependents that are not cloned cannot be checked: report them as missing, not silently skipped.
-	var present []string
-	for _, n := range all {
-		p, _ := m.Project(n)
-		if gitx.IsRepo(m.Dir(p)) {
-			present = append(present, n)
-		}
-	}
-	a.All = m.TopoOrder(present)
+	// Dependents that are not cloned stay in scope: checking them fails with "no clonado"
+	// instead of silently passing (absence of evidence never counts as passing).
+	a.All = m.TopoOrder(manifest.Union(changed, a.Dependents))
 	if len(a.Errors) == 0 {
 		a.Errors = nil
 	}

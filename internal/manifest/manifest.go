@@ -26,6 +26,19 @@ const (
 
 var ValidLayers = []string{LayerRules, LayerStatic, LayerVerify}
 
+// ProtectedConfig is the workspace configuration that defines quality: the manifest, the
+// rules, the verifier, agent configuration and CI. Agents may not modify it, and the gate
+// refuses to merge while any of it has uncommitted changes in the meta-repo.
+var ProtectedConfig = []string{
+	"ws.yaml",
+	"rules/**",
+	"verify/**",
+	".claude/**",
+	".github/**",
+	"AGENTS.md",
+	"CLAUDE.md",
+}
+
 type Manifest struct {
 	Version    int       `yaml:"version"`
 	Name       string    `yaml:"name"`
@@ -235,6 +248,9 @@ func (m *Manifest) Validate() error {
 			for _, s := range p.Verify.Steps {
 				if s.Name == "" || strings.TrimSpace(s.Run) == "" {
 					errs = append(errs, fmt.Sprintf("proyecto %q: cada verify step necesita name y run", p.Name))
+				}
+				if s.Name != "" && !nameRe.MatchString(s.Name) {
+					errs = append(errs, fmt.Sprintf("proyecto %q: verify step %q: nombre inválido (minúsculas, dígitos, . _ -; se usa como carpeta de evidencia)", p.Name, s.Name))
 				}
 				if stepNames[s.Name] {
 					errs = append(errs, fmt.Sprintf("proyecto %q: verify step %q duplicado", p.Name, s.Name))

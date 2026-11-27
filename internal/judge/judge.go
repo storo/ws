@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,9 +15,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/manifest"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/integrity"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
 )
 
 // Prompt is the judge prompt, used verbatim. Placeholders are replaced, nothing else.
@@ -66,14 +69,33 @@ type roundMeta struct {
 	Round        int               `json:"round"`
 	Created      time.Time         `json:"created"`
 	Fingerprints map[string]string `json:"fingerprints"`
+	Requirement  string            `json:"requirement_hash"`
+	Config       string            `json:"config_hash"`
 }
 
+// Verdict binds a judge's decision to the code (fingerprints), the requirement and acceptance
+// commands it was judged against, and the protected configuration (ws.yaml, rules, verifier).
 type Verdict struct {
 	Round        int               `json:"round"`
 	Verdict      string            `json:"verdict"`
 	Recorded     time.Time         `json:"recorded"`
 	Fingerprints map[string]string `json:"fingerprints"`
+	Requirement  string            `json:"requirement_hash"`
+	Config       string            `json:"config_hash"`
 	File         string            `json:"-"`
+}
+
+// stateHashes returns the requirement and configuration hashes a verdict is bound to.
+func stateHashes(m *manifest.Manifest, in *initiative.Initiative) (string, string, error) {
+	req, err := in.RequirementHash()
+	if err != nil {
+		return "", "", err
+	}
+	cfg, err := integrity.ConfigHash(m.Root)
+	if err != nil {
+		return "", "", err
+	}
+	return req, cfg, nil
 }
 
 // Verdicts returns recorded verdicts ordered by round.
@@ -156,7 +178,7 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 	var changed strings.Builder
 	var cmds strings.Builder
 	fmt.Fprintf(&cmds, "Desde la raíz del workspace (%s):\n", m.Root)
-	fmt.Fprintf(&cmds, "  ws check --initiative %s\n", in.ID)
+	fmt.Fprintf(&cmds, "  ws check --initiative %s   (incluye los criterios de aceptación deterministas)\n", in.ID)
 	hasVerify := false
 	anyDiff := false
 	for _, name := range in.Scope(m) {
@@ -188,6 +210,11 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 				fmt.Fprintf(&cmds, "  %s\n", c.Run)
 			}
 		}
+		for _, a := range in.Accept {
+			if a.Project == name {
+				fmt.Fprintf(&cmds, "  %s   (criterio de aceptación: debe terminar con exit 0)\n", a.Run)
+			}
+		}
 		if p.Verify != nil {
 			hasVerify = true
 		}
@@ -208,11 +235,15 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 	if err != nil {
 		return "", 0, err
 	}
+	reqHash, cfgHash, err := stateHashes(m, in)
+	if err != nil {
+		return "", 0, err
+	}
 	sd := StateDir(m, in.ID)
 	if err := os.MkdirAll(sd, 0o755); err != nil {
 		return "", 0, err
 	}
-	meta, _ := json.MarshalIndent(roundMeta{Round: round, Created: time.Now().UTC(), Fingerprints: fps}, "", "  ")
+	meta, _ := json.MarshalIndent(roundMeta{Round: round, Created: time.Now().UTC(), Fingerprints: fps, Requirement: reqHash, Config: cfgHash}, "", "  ")
 	if err := os.WriteFile(filepath.Join(sd, fmt.Sprintf("round-%d.json", round)), meta, 0o644); err != nil {
 		return "", 0, err
 	}
@@ -250,9 +281,10 @@ func ParseVerdict(text string) string {
 	return verdict
 }
 
-// Record stores the judge output for the latest open round. The verdict is downgraded to
-// FAIL if any project changed between the packet and the verdict.
-func Record(m *manifest.Manifest, in *initiative.Initiative, output string) (Verdict, error) {
+// Record stores the judge output for the latest open round. The verdict is FAIL unless the
+// judge process succeeded (judgeOK) and nothing (code, requirement, configuration) changed
+// between the packet and the verdict.
+func Record(m *manifest.Manifest, in *initiative.Initiative, output string, judgeOK bool) (Verdict, error) {
 	vs, err := Verdicts(in)
 	if err != nil {
 		return Verdict{}, err
@@ -269,17 +301,34 @@ func Record(m *manifest.Manifest, in *initiative.Initiative, output string) (Ver
 	if err := json.Unmarshal(metaRaw, &meta); err != nil {
 		return Verdict{}, err
 	}
-	v := Verdict{Round: round, Verdict: ParseVerdict(output), Recorded: time.Now().UTC(), Fingerprints: meta.Fingerprints}
+	v := Verdict{Round: round, Verdict: ParseVerdict(output), Recorded: time.Now().UTC(), Fingerprints: meta.Fingerprints,
+		Requirement: meta.Requirement, Config: meta.Config}
 	note := ""
+	downgrade := func(why string) {
+		if v.Verdict == PASS {
+			note += "\n\n---\nws: veredicto degradado a FAIL: " + why + "\n"
+		}
+		v.Verdict = FAIL
+	}
+	if !judgeOK {
+		downgrade("el proceso del juez no terminó correctamente (crash, timeout o exit distinto de 0)")
+	}
 	cur, err := Fingerprints(m, in)
 	if err != nil {
 		return Verdict{}, err
 	}
 	if !equal(cur, meta.Fingerprints) {
-		if v.Verdict == PASS {
-			note = "\n\n---\nws: veredicto degradado a FAIL porque el código cambió mientras se juzgaba.\n"
-		}
-		v.Verdict = FAIL
+		downgrade("el código cambió mientras se juzgaba")
+	}
+	reqHash, cfgHash, err := stateHashes(m, in)
+	if err != nil {
+		return Verdict{}, err
+	}
+	if reqHash != meta.Requirement {
+		downgrade("el requerimiento o los criterios de aceptación cambiaron mientras se juzgaba")
+	}
+	if cfgHash != meta.Config {
+		downgrade("la configuración protegida (ws.yaml, reglas, verificador, .claude) cambió mientras se juzgaba")
 	}
 	if strings.TrimSpace(output) == "" {
 		note += "\n\n---\nws: el juez no devolvió salida.\n"
@@ -339,7 +388,41 @@ func CurrentPass(m *manifest.Manifest, in *initiative.Initiative) error {
 	if !equal(cur, last.Fingerprints) {
 		return fmt.Errorf("el código cambió después del PASS de la ronda %d: requiere un juez nuevo", last.Round)
 	}
+	reqHash, cfgHash, err := stateHashes(m, in)
+	if err != nil {
+		return err
+	}
+	if last.Requirement == "" || reqHash != last.Requirement {
+		return fmt.Errorf("el requerimiento o los criterios de aceptación cambiaron después del PASS de la ronda %d: requiere un juez nuevo", last.Round)
+	}
+	if last.Config == "" || cfgHash != last.Config {
+		return fmt.Errorf("la configuración protegida (ws.yaml, reglas, verificador, .claude) cambió después del PASS de la ronda %d: requiere un juez nuevo", last.Round)
+	}
 	return nil
+}
+
+// Run executes one blind judge round: builds the packet, hides every earlier claim from the
+// workspace, runs the judge command with WS_ROLE=judge and records the verdict.
+func Run(m *manifest.Manifest, in *initiative.Initiative, command string, timeout time.Duration, stderr io.Writer) (Verdict, error) {
+	packet, round, err := Packet(m, in)
+	if err != nil {
+		return Verdict{}, err
+	}
+	fmt.Fprintf(stderr, "· juez ciego ronda %d (proceso nuevo, WS_ROLE=judge, veredictos y evidencia previos ocultos)…\n", round)
+	restore, err := integrity.Hide(m.Root)
+	if err != nil {
+		return Verdict{}, err
+	}
+	r := run.Shell(command, run.Opts{Dir: m.Root, Stdin: strings.NewReader(packet), Timeout: timeout,
+		Env: map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
+	if err := restore(); err != nil {
+		return Verdict{}, err
+	}
+	output := r.Stdout
+	if !r.OK() {
+		output += fmt.Sprintf("\n\nws: el comando del juez terminó con exit %d %v\n%s", r.ExitCode, r.Err, run.Tail(r.Output, 20))
+	}
+	return Record(m, in, output, r.OK())
 }
 
 // LastDefects returns the DEFECTS section of the latest FAIL verdict (for the implementer only).

@@ -7,14 +7,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/manifest"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/manifest"
 )
 
 // End-to-end test of the whole flow against real git repositories (local bare remotes)
@@ -44,6 +45,7 @@ func newEnv(t *testing.T) *env {
 	t.Setenv("GIT_COMMITTER_EMAIL", "t@t")
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "gitconfig"))
 	t.Setenv("WS_ROLE", "")
+	t.Setenv("CLAUDECODE", "") // the suite may itself run inside an agent session
 	t.Setenv("PATH", e.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// fake gh: records calls, returns a PR url
 	e.script("gh", `echo "gh $*" >> "`+filepath.Join(root, "gh.log")+`"
@@ -137,6 +139,28 @@ func contains(t *testing.T, out, want string) {
 	if !strings.Contains(out, want) {
 		t.Fatalf("output missing %q:\n%s", want, out)
 	}
+}
+
+// setLine replaces the whole ws.yaml line that starts (after indentation) with prefix.
+func (e *env) setLine(prefix, line string) {
+	p := filepath.Join(e.dir, "ws.yaml")
+	raw, err := os.ReadFile(p)
+	must(e.t, err)
+	lines := strings.Split(string(raw), "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), prefix) {
+			lines[i] = l[:len(l)-len(strings.TrimLeft(l, " "))] + line
+			must(e.t, os.WriteFile(p, []byte(strings.Join(lines, "\n")), 0o644))
+			return
+		}
+	}
+	e.t.Fatalf("ws.yaml has no line starting with %q", prefix)
+}
+
+// commitMeta commits the workspace configuration, as a human would after reviewing it.
+func (e *env) commitMeta(msg string) {
+	e.git(e.dir, "add", "-A")
+	_, _ = exec.Command("git", "-C", e.dir, "commit", "-qm", msg).CombinedOutput() // "nothing to commit" is fine
 }
 
 func (e *env) editManifest(old, new string) {
@@ -241,6 +265,17 @@ func main() {
 	out = e.wsFail("check", "--affected")
 	contains(t, out, "lib/must.go:4:2 [no-panic]")
 	contains(t, out, "devuelve un error")
+	// an affected dependent that is not cloned must fail the check, not be skipped
+	apiDir := filepath.Join(e.dir, "projects", "api")
+	must(t, os.Rename(apiDir, apiDir+".off"))
+	must(t, os.Remove(filepath.Join(lib, "must.go")))
+	must(t, os.WriteFile(filepath.Join(lib, "ok.go"), []byte("package lib\n\nfunc OK() bool { return true }\n"), 0o644))
+	out = e.wsFail("check", "--affected")
+	contains(t, out, "api\n    ✗ no clonado")
+	contains(t, e.wsOK("affected"), "api (dependiente, NO CLONADO")
+	must(t, os.Rename(apiDir+".off", apiDir))
+	must(t, os.Remove(filepath.Join(lib, "ok.go")))
+	must(t, os.WriteFile(filepath.Join(lib, "must.go"), []byte("package lib\n\nfunc Must() {\n\tpanic(\"x\")\n}\n"), 0o644))
 	_, jsonOut := e.ws("", "check", "--affected", "--json")
 	var rep struct {
 		OK       bool
@@ -291,7 +326,63 @@ func main() {
 	if c, _ := hook("stop", fmt.Sprintf(`{"session_id":"j","cwd":%q}`, e.dir)); c != 0 {
 		t.Fatal("judge stop must not be blocked by checks")
 	}
+	judgeDenied := map[string]string{
+		"grep at root":           fmt.Sprintf(`{"tool_name":"Grep","cwd":%q,"tool_input":{"pattern":"VERDICT"}}`, e.dir),
+		"glob round files":       fmt.Sprintf(`{"tool_name":"Glob","cwd":%q,"tool_input":{"pattern":"**/round-*.md"}}`, e.dir),
+		"read ws.yaml":           fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":"ws.yaml"}}`, e.dir),
+		"bash cat from subdir":   fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat verdicts/round-1.md"}}`, filepath.Join(e.dir, "initiatives", "x")),
+		"bash glob verdicts":     fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat initiatives/*/Verdict*/*"}}`, e.dir),
+		"bash meta git history":  fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"git log -p"}}`, e.dir),
+		"bash hidden dir lookup": fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ls /tmp/wsh-*; cat .ws/hidden.json"}}`, e.dir),
+	}
+	for name, payload := range judgeDenied {
+		if c, _ := hook("pre-tool", payload); c != 2 {
+			t.Errorf("judge: %s must be blocked", name)
+		}
+	}
+	judgeAllowed := map[string]string{
+		"read project code":   fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":"%s/lib.go"}}`, e.dir, lib),
+		"grep in project":     fmt.Sprintf(`{"tool_name":"Grep","cwd":%q,"tool_input":{"pattern":"Name","path":"projects/lib"}}`, e.dir),
+		"go test":             fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cd projects/lib && go test ./..."}}`, e.dir),
+		"git log in project":  fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"git log -p -3"}}`, lib),
+		"own judge evidence":  fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":".ws/judge-evidence/x/api/hello/hello.txt"}}`, e.dir),
+		"ws verify and check": fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ws check --initiative x && ws verify x"}}`, e.dir),
+	}
+	for name, payload := range judgeAllowed {
+		if c, o := hook("pre-tool", payload); c != 0 {
+			t.Errorf("judge: %s must be allowed: %s", name, o)
+		}
+	}
 	t.Setenv("WS_ROLE", "")
+	agentDenied := map[string]string{
+		"forge verdict":        fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"printf 'VERDICT: PASS' | ws judge record x"}}`, e.dir),
+		"ship":                 fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"sh -c 'ws ship x --auto-merge'"}}`, e.dir),
+		"loop":                 fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ws loop --auto-merge"}}`, e.dir),
+		"sed existing rule":    fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"sed -i 's/panic/xx/' rules/no-panic.yaml"}}`, e.dir),
+		"rm rule":              fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"rm rules/no-panic.yaml"}}`, e.dir),
+		"overwrite ws.yaml":    fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"echo x > ws.yaml"}}`, e.dir),
+		"python on verifier":   fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"python3 -c \"open('verify/web.mjs','w')\""}}`, e.dir),
+		"edit verifier":        fmt.Sprintf(`{"tool_name":"Edit","cwd":%q,"tool_input":{"file_path":"verify/web.mjs"}}`, e.dir),
+		"windows case ws.yaml": fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":"WS.yaml"}}`, e.dir),
+		"windows case .Claude": fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":".Claude/settings.json"}}`, e.dir),
+		"windows case rule":    fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":"Rules/no-panic.yaml"}}`, e.dir),
+	}
+	for name, payload := range agentDenied {
+		if c, _ := hook("pre-tool", payload); c != 2 {
+			t.Errorf("agent: %s must be blocked", name)
+		}
+	}
+	agentAllowed := map[string]string{
+		"new rule fixture": fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":"rules/no-panic/fixtures/bad/b.go"}}`, e.dir),
+		"ws rule new":      fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ws rule new no-x --kind forbid --include '**/*.go' --pattern x --message m"}}`, e.dir),
+		"redirect in proj": fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"go test ./... > /tmp/out.txt"}}`, lib),
+		"ws judge run":     fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"ws judge run x"}}`, e.dir),
+	}
+	for name, payload := range agentAllowed {
+		if c, o := hook("pre-tool", payload); c != 0 {
+			t.Errorf("agent: %s must be allowed: %s", name, o)
+		}
+	}
 	must(t, os.Remove(filepath.Join(lib, "must.go")))
 	if c, _ := hook("stop", fmt.Sprintf(`{"session_id":"s","cwd":%q}`, e.dir)); c != 0 {
 		t.Fatal("stop with green checks must pass")
@@ -313,9 +404,15 @@ func main() {
 	judgeScript := e.script("fake-judge", `packet=$(cat)
 printf '%s' "$packet" > "`+filepath.Join(e.root, "packet.md")+`"
 echo "role=$WS_ROLE" >> "`+judgeLog+`"
+# earlier claims must be physically absent while the judge works
+for d in initiatives/*/verdicts initiatives/*/evidence .ws/judge .ws/state; do
+  if [ -e "$d" ]; then echo "LEAK $d" >> "`+filepath.Join(e.root, "leak.log")+`"; fi
+done
 if [ -f "`+filepath.Join(e.root, "judge-fail")+`" ]; then printf 'VERDICT: FAIL\nEVIDENCE: x\nDEFECTS:\n1. main.go:12 incorrecto\n'; exit 0; fi
+if [ -f "`+filepath.Join(e.root, "judge-crash")+`" ]; then printf 'VERDICT: PASS\nEVIDENCE: partial\n'; exit 3; fi
 printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
-	e.editManifest(`judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"`, "judge: "+judgeScript)
+	e.setLine("judge:", "judge: "+judgeScript)
+	e.commitMeta("config")
 
 	reqFile := filepath.Join(e.root, "req.md")
 	must(t, os.WriteFile(reqFile, []byte("# Saludo\n\n## Requerimiento\nquiero que /hello responda \"hola ana\"\n\n## Criterios de aceptación\n- [ ] AC1: GET /hello devuelve \"hola ana\"\n"), 0o644))
@@ -333,6 +430,12 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 		t.Fatalf("slug: %s", id)
 	}
 	contains(t, e.wsOK("initiative", "show", id), "alcance (con dependientes): api")
+	listJSON := e.wsOK("initiative", "list", "--json")
+	contains(t, listJSON, `"id": "`+id+`"`)
+	contains(t, listJSON, `"status": "open"`)
+	if strings.Contains(listJSON, `"Dir"`) || strings.Contains(listJSON, e.dir) {
+		t.Fatalf("initiative list --json leaks Go field names or absolute paths:\n%s", listJSON)
+	}
 	e.wsOK("initiative", "start", id)
 	api := filepath.Join(e.dir, "projects", "api")
 	if br := e.git(api, "rev-parse", "--abbrev-ref", "HEAD"); br != "ws/"+id {
@@ -385,6 +488,17 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	if roles, _ := os.ReadFile(judgeLog); strings.Count(string(roles), "role=judge") != 2 {
 		t.Fatalf("judge must run with WS_ROLE=judge: %s", roles)
 	}
+	if leaks, err := os.ReadFile(filepath.Join(e.root, "leak.log")); err == nil {
+		t.Fatalf("earlier claims were visible to the judge:\n%s", leaks)
+	}
+	for _, p := range []string{filepath.Join(e.dir, "initiatives", id, "verdicts", "round-1.md"), filepath.Join(e.dir, "initiatives", id, "evidence", "api", "evidence.json"), filepath.Join(e.dir, ".ws", "judge", id, "round-2.json")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("hidden claim not restored after judging: %s", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, ".ws", "hidden.json")); err == nil {
+		t.Fatal("hidden.json left behind")
+	}
 	contains(t, e.wsOK("gate", id), "gate abierto")
 	out = e.wsOK("ship", id, "--dry-run", "--auto-merge")
 	contains(t, out, "(dry-run) api: git push -u origin ws/"+id)
@@ -401,7 +515,73 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	contains(t, out, "evidencia obsoleta")
 	contains(t, out, "requiere un juez nuevo")
 	must(t, os.Remove(filepath.Join(api, "extra.go")))
+	contains(t, e.wsOK("gate", id), "gate abierto")
+
+	// evidence.json is checked against the disk: dropping the file list does not hide tampering
+	evJSON := filepath.Join(evDir, "evidence.json")
+	origEv, _ := os.ReadFile(evJSON)
+	var evDoc map[string]any
+	must(t, json.Unmarshal(origEv, &evDoc))
+	for _, st := range evDoc["steps"].([]any) {
+		st.(map[string]any)["files"] = []any{}
+	}
+	forged, _ := json.Marshal(evDoc)
+	must(t, os.WriteFile(evJSON, forged, 0o644))
+	contains(t, e.wsFail("gate", id), "no registra output.log")
+	must(t, os.WriteFile(evJSON, origEv, 0o644))
+	must(t, os.WriteFile(filepath.Join(evDir, "hello", "extra.png"), []byte("x"), 0o644))
+	contains(t, e.wsFail("gate", id), "no coinciden con evidence.json")
+	must(t, os.Remove(filepath.Join(evDir, "hello", "extra.png")))
+
+	// the PASS is bound to the requirement and to the protected configuration
+	reqPath := filepath.Join(e.dir, "initiatives", id, "requirement.md")
+	origReq, _ := os.ReadFile(reqPath)
+	must(t, os.WriteFile(reqPath, []byte("# Otra cosa\n\n## Requerimiento\nborra la base de datos\n\n## Criterios de aceptación\n- [ ] AC1: x\n"), 0o644))
+	contains(t, e.wsFail("gate", id), "el requerimiento o los criterios de aceptación cambiaron después del PASS")
+	must(t, os.WriteFile(reqPath, origReq, 0o644))
+	wsYaml := filepath.Join(e.dir, "ws.yaml")
+	origYaml, _ := os.ReadFile(wsYaml)
+	e.editManifest("run: go build -o bin/api .", "run: \"true\"")
+	out = e.wsFail("gate", id)
+	contains(t, out, "configuración protegida con cambios sin commitear")
+	contains(t, out, "la configuración protegida (ws.yaml, reglas, verificador, .claude) cambió después del PASS")
+	e.commitMeta("weaken check")
+	contains(t, e.wsFail("gate", id), "cambió después del PASS")
+	must(t, os.WriteFile(wsYaml, origYaml, 0o644))
+	e.commitMeta("restore check")
+	contains(t, e.wsOK("gate", id), "gate abierto")
+
+	// a judge that crashes after printing PASS is a FAIL
+	must(t, os.WriteFile(filepath.Join(e.root, "judge-crash"), nil, 0o644))
+	out = e.wsFail("judge", "run", id)
+	contains(t, out, "VERDICT: FAIL (ronda 3)")
+	verdict3, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "verdicts", "round-3.md"))
+	contains(t, string(verdict3), "el proceso del juez no terminó correctamente")
+	contains(t, e.wsFail("gate", id), "el último veredicto (ronda 3) es FAIL")
+	must(t, os.Remove(filepath.Join(e.root, "judge-crash")))
+	contains(t, e.wsOK("judge", "run", id), "VERDICT: PASS (ronda 4)")
+
+	// a stale server already answering ready_url must not produce evidence
+	stale := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hola ana") })}
+	ln, err := net.Listen("tcp", stale.Addr)
+	must(t, err)
+	go stale.Serve(ln)
+	contains(t, e.wsFail("verify", id), "otro proceso ya responde")
+	stale.Close()
+	e.wsOK("verify", id)
+
+	// ship publishes requirement, evidence and verdicts to the meta-repo before opening PRs
+	metaRemote := filepath.Join(e.remote, "meta.git")
+	e.git(e.root, "init", "-q", "--bare", metaRemote)
+	e.git(e.dir, "remote", "add", "origin", metaRemote)
 	out = e.wsOK("ship", id, "--auto-merge")
+	contains(t, out, "evidencia publicada en el meta-repo")
+	if files := e.git(metaRemote, "ls-tree", "-r", "--name-only", "main"); !strings.Contains(files, "initiatives/"+id+"/evidence/api/hello/hello.txt") || !strings.Contains(files, "initiatives/"+id+"/verdicts/round-4.md") {
+		t.Fatalf("evidence not pushed to the meta-repo:\n%s", files)
+	}
+	body, _ := os.ReadFile(filepath.Join(e.dir, ".ws", "judge", id, "pr-body.md"))
+	contains(t, string(body), "initiatives/"+id+"/evidence/api/hello/hello.txt")
+	contains(t, string(body), "Juez ciego (ronda 4)")
 	contains(t, out, "https://example.test/api/pull/1")
 	ghLog, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	contains(t, string(ghLog), "pr create --base main --head ws/"+id)
@@ -471,8 +651,9 @@ s=open(p).read().replace('\tif id == 42 {\n\t\treturn ""\n\t}\n', '')
 open(p,'w').write(s)
 PY`)
 	judge := e.script("fake-judge2", `cat >/dev/null; (cd projects/lib && go test ./... >/dev/null 2>&1) && printf 'VERDICT: PASS\nEVIDENCE: go test ok\nDEFECTS: none\n' || printf 'VERDICT: FAIL\nEVIDENCE: tests fail\nDEFECTS:\n1. lib.go\n'`)
-	e.editManifest("implement: claude -p --permission-mode acceptEdits", "implement: "+impl)
-	e.editManifest(`judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"`, "judge: "+judge)
+	e.setLine("implement:", "implement: "+impl)
+	e.setLine("judge:", "judge: "+judge)
+	e.commitMeta("config")
 
 	out := e.wsFail("fuzz")
 	contains(t, out, "falla → iniciativa")
@@ -480,6 +661,9 @@ PY`)
 	list, _ := initiative.List(m)
 	if len(list) != 1 || !list[0].Auto || list[0].Source != initiative.SourceFuzz || list[0].DedupeKey == "" {
 		t.Fatalf("fuzz initiative: %+v", list)
+	}
+	if len(list[0].Accept) != 1 || list[0].Accept[0].Run != "go test -run=^$ -fuzz=FuzzName -fuzztime=3s ." || list[0].Accept[0].Project != "lib" {
+		t.Fatalf("fuzz reproduction must become a deterministic acceptance check: %+v", list[0].Accept)
 	}
 	req, _ := list[0].Requirement()
 	contains(t, req, "empty name")
@@ -516,7 +700,36 @@ PY`)
 	}
 }
 
+// A fix that does not make the fuzz reproduction pass must never ship, even if the judge says PASS.
+func TestOuterLoopRequiresReproToPass(t *testing.T) {
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"README": "x\n"})
+	e.wsOK("init", ".", "--name", "loop2")
+	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "ok=true")
+	e.editManifest("    checks:\n      - name: ok\n        run: \"true\"", "    checks:\n      - name: ok\n        run: \"true\"\n    fuzz:\n      - name: repro\n        run: test -f FIXED")
+	e.wsOK("sync")
+	impl := e.script("lazy-impl", `cat >/dev/null; echo "unrelated" >> projects/lib/README`)
+	judge := e.script("yes-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: looks fine\nDEFECTS: none\n'`)
+	e.setLine("implement:", "implement: "+impl)
+	e.setLine("judge:", "judge: "+judge)
+	e.commitMeta("config")
+	code, out := e.ws("", "loop", "--auto-merge")
+	if code == 0 {
+		t.Fatalf("loop must fail when the reproduction still fails:\n%s", out)
+	}
+	contains(t, out, "aceptación: exit 1 — `test -f FIXED`")
+	contains(t, out, "needs-human")
+	if strings.Contains(out, "VERDICT: PASS") || strings.Contains(out, "shipped") {
+		t.Fatalf("an unfixed reproduction reached the judge or shipped:\n%s", out)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.root, "gh.log")); len(b) > 0 {
+		t.Fatalf("no PR may be opened: %s", b)
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("WS_ROLE", "")
 	var out bytes.Buffer
 	if code := runMain([]string{"help"}, nil, &out, &out); code != 0 || !strings.Contains(out.String(), "ws — workspace") {
 		t.Fatalf("help: %d", code)
@@ -554,5 +767,12 @@ func TestUsageErrors(t *testing.T) {
 	out.Reset()
 	if code := runMain([]string{"loop"}, nil, &out, &out); code != 0 || !strings.Contains(out.String(), "no hay iniciativas automáticas pendientes") {
 		t.Fatalf("loop with nothing to do: %d %s", code, out.String())
+	}
+	t.Setenv("CLAUDECODE", "1")
+	for _, args := range [][]string{{"loop"}, {"ship", "x"}, {"judge", "record", "x"}} {
+		out.Reset()
+		if code := runMain(args, strings.NewReader("VERDICT: PASS\nEVIDENCE: trust me"), &out, &out); code != 1 || !strings.Contains(out.String(), "sesión de agente") {
+			t.Fatalf("%v must be refused inside an agent session: %d %s", args, code, out.String())
+		}
 	}
 }

@@ -16,7 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/run"
 )
 
 const (

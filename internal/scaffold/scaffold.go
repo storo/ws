@@ -12,8 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/run"
 )
 
 //go:embed all:templates

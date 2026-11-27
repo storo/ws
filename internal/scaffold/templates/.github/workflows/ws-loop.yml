@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WS_MODULE: github.com/voidlab/ws/cmd/ws@latest
+  WS_MODULE: github.com/storo/ws/cmd/ws@latest
 
 jobs:
   loop:

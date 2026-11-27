@@ -49,7 +49,8 @@ cd verify && npm install && npx playwright install chromium   # verificación we
 ## Flujo (inner loop)
 
 ```bash
-ws initiative new "Login SSO" --projects api,web --requirement-file req.md   # requerimiento verbatim + criterios
+ws initiative new "Login SSO" --projects api,web --requirement-file req.md \
+  --accept "api=go test ./auth -run TestSSO"   # requerimiento verbatim + criterios deterministas
 ws initiative start <id>        # rama ws/<id> en cada proyecto (sin tracking de main)
 claude                          # el agente trabaja; hooks aplican reglas y bloquean el Stop en rojo
 ws check --initiative <id>      # rules + static en proyectos de la iniciativa y sus dependientes
@@ -57,15 +58,21 @@ ws initiative commit <id>       # lo juzgado tiene que ser exactamente lo que se
 ws verify <id>                  # evidencia en initiatives/<id>/evidence, ligada al fingerprint del código
 ws judge run <id>               # juez nuevo (WS_ROLE=judge): solo requerimiento + diff + comandos
 ws gate <id>                    # checks verdes + evidencia vigente y sin alterar + PASS sobre el código actual
-ws ship <id> --auto-merge       # push + gh pr create + gh pr merge --auto, dependencias primero
+ws ship <id> --auto-merge       # (humano) publica evidencia en el meta-repo, push + gh pr create + auto-merge
 ```
 
 Garantías:
 
-- **La evidencia y el veredicto caducan solos**: ambos guardan el fingerprint (HEAD + diff + untracked) de cada proyecto; cualquier cambio posterior los invalida. Si un archivo de evidencia se modifica, el hash no calza y el gate se cierra.
-- **Juez ciego de verdad**: el paquete no incluye resúmenes, salidas de tests, evidencia ni veredictos previos; con `WS_ROLE=judge` los hooks le bloquean leer `verdicts/`, `evidence/` y `.ws/judge/`; su propio `ws verify` escribe en `.ws/judge-evidence/`. El veredicto por defecto es FAIL: una salida sin `VERDICT:` válido, con eco de la plantilla o un PASS sin `EVIDENCE` cuentan como FAIL. Si el código cambia mientras juzga, el PASS se degrada a FAIL.
+- **Los agentes no se autocertifican ni shipean**: `ws judge record`, `ws ship` y `ws loop` se niegan a correr dentro de una sesión de agente (`CLAUDECODE`/`WS_ROLE`), el hook PreToolUse los bloquea en Bash y `.claude/settings.json` los deniega. El veredicto sale solo de `ws judge run` (juez independiente) y el ship lo corre el humano o el outer loop en CI.
+- **La configuración que define la calidad no se puede debilitar en silencio**: `ws.yaml`, `rules/`, `verify/`, `.claude/`, `.github/`, `AGENTS.md`, `CLAUDE.md`, evidencia y veredictos están protegidos frente a Edit/Write (con comparación sin distinguir mayúsculas, por Windows/macOS) y, en la medida de lo posible, frente a comandos Bash que los modifican. El gate exige además que esa configuración esté commiteada en el meta-repo, y cada veredicto guarda su hash: si cambia después del PASS, el gate se cierra. Las reglas nuevas y sus fixtures sí se pueden crear (`/correct`); un humano las commitea.
+- **Evidencia y veredicto caducan solos**: ambos se ligan al fingerprint (HEAD + diff + untracked) de cada proyecto, y el veredicto además al hash del requerimiento, de los criterios de aceptación y de la configuración protegida. `evidence.json` se contrasta con el disco: los archivos deben coincidir exactamente, incluido `output.log`, y con los mismos hashes.
+- **Juez ciego de verdad**: el paquete no incluye resúmenes, salidas de tests, evidencia ni veredictos previos. Mientras juzga, los veredictos, la evidencia y el estado previos se **mueven fuera del workspace** (si algo se interrumpe, el próximo comando `ws` los restaura). Con `WS_ROLE=judge`, los hooks lo confinan al código de los proyectos y a su propia evidencia (`.ws/judge-evidence/`) y le bloquean la historia git del meta-repo. El veredicto por defecto es FAIL: no hay `VERDICT:` válido, hay eco de la plantilla, hay PASS sin `EVIDENCE`, el proceso del juez falló o hizo timeout, o el código, el requerimiento o la configuración cambiaron mientras juzgaba.
 - **Tres FAIL → needs-human**: no se lanzan más jueces y el gate queda cerrado.
-- **Los agentes no pueden debilitar los checks**: `ws.yaml`, `.claude/`, reglas existentes, evidencia y veredictos están protegidos (las reglas nuevas sí se pueden crear). No hay comentarios de supresión inline.
+- **Criterios de aceptación deterministas**: `ws initiative new --accept proyecto=comando` declara comandos que deben salir con exit 0. Las iniciativas de fuzz llevan la reproducción como criterio, así que el gate y el outer loop la re-ejecutan: un "fix" que no la hace pasar no llega ni al juez.
+- **Verify honesto**: si algo ya responde en `ready_url` antes de arrancar, falla en vez de certificar un proceso viejo. Si el servidor muere durante la verificación, también falla. Al terminar, mata el árbol de procesos completo (`taskkill /T /F` en Windows).
+- **La evidencia llega al PR**: `ws ship` commitea `initiatives/<id>` (requerimiento, evidencia y veredictos) en el meta-repo y lo pushea; el PR de cada proyecto enlaza los archivos y embebe las capturas.
+
+Límites conocidos: el guard de Bash es de mejor esfuerzo (un agente con shell y el mismo usuario del sistema siempre puede ofuscar un comando). Lo que no depende de eso es el gate: re-ejecuta checks y aceptación, exige configuración commiteada y valida hashes.
 
 ## Reglas (corrección → check)
 

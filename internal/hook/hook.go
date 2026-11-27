@@ -8,12 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
-	"github.com/voidlab/ws/internal/check"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/rules"
-	"github.com/voidlab/ws/internal/workspace"
+	"github.com/storo/ws/internal/check"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/rules"
+	"github.com/storo/ws/internal/workspace"
 )
 
 const (
@@ -49,26 +50,32 @@ func ReadInput(r io.Reader) (*Input, error) {
 }
 
 // DefaultProtected are workspace paths agents must not edit: the checks themselves,
-// the agent configuration, the manifest and everything that records verification.
-var DefaultProtected = []string{
-	".claude/**",
-	"ws.yaml",
-	"CLAUDE.md",
-	"AGENTS.md",
-	".github/**",
+// the verifier, the agent configuration, the manifest and everything that records verification.
+var DefaultProtected = append(append([]string{}, manifest.ProtectedConfig...),
 	".ws/**",
 	"initiatives/*/verdicts/**",
 	"initiatives/*/evidence/**",
 	"initiatives/*/initiative.yaml",
-}
+)
 
-// judgeHidden are paths a judge must not read: other people's claims about the work.
-var judgeHidden = []string{
-	".ws/judge/**",
-	".ws/state/**",
-	"initiatives/*/verdicts/**",
-	"initiatives/*/evidence/**",
-}
+// protectedTokens are path fragments that, combined with a mutating shell verb, mark a Bash
+// command as an attempt to modify protected files. Best effort: the gate re-checks that the
+// protected configuration is committed and unmodified, and verdicts/evidence are bound to hashes.
+var protectedTokens = []string{"ws.yaml", "rules/", "rules\\", ".claude", "verify/", "verify\\", ".github", ".ws/", ".ws\\",
+	"verdicts", "/evidence", "\\evidence", "initiative.yaml", "requirement.md", "agents.md", "claude.md"}
+
+var mutatingRe = regexp.MustCompile(`(?i)(\brm\b|\bmv\b|\bcp\b|\bsed\b[^|;&]*\s-i|\btee\b|>|\btruncate\b|\bchmod\b|\bln\b|\bdd\b|\binstall\b|` +
+	`\bgit\s+(checkout|restore|reset|rm|mv|stash|commit|add|clean|apply|am|cherry-pick|revert|merge|rebase|pull)\b|` +
+	`\bperl\b|\bpython[0-9.]*\b|\bnode\b|\bruby\b|\bgo\s+run\b|\bawk\b[^|;&]*-i|` +
+	`set-content|out-file|add-content|remove-item|move-item|copy-item|new-item|\bdel\b|\berase\b|\bren\b|\bmove\b|\bcopy\b)`)
+
+// privilegedRe are ws commands that certify or ship work. Only a human or the outer loop
+// (`ws loop`, outside any agent session) may run them.
+var privilegedRe = regexp.MustCompile(`(?i)\bws(\.exe)?["']?\s+(judge\s+record|ship|loop)\b`)
+
+var judgeBashTokens = []string{"verdict", "evidence", ".ws/", ".ws\\", "round-", "packet", "ws-hidden", "pr-body"}
+
+var gitHistoryRe = regexp.MustCompile(`(?i)\bgit\b.*\b(log|show|grep|rev-list|cat-file|reflog|stash|blame|archive|ls-tree|whatchanged)\b`)
 
 func role() string { return os.Getenv("WS_ROLE") }
 
@@ -100,9 +107,11 @@ func relToRoot(m *manifest.Manifest, abs string) (string, bool) {
 	return filepath.ToSlash(r), true
 }
 
+// matchAny matches case-insensitively: on Windows and macOS `WS.yaml` and `ws.yaml` are the same file.
 func matchAny(globs []string, rel string) (string, bool) {
+	low := strings.ToLower(rel)
 	for _, g := range globs {
-		if rules.GlobMatch(g, rel) {
+		if rules.GlobMatch(strings.ToLower(g), low) {
 			return g, true
 		}
 	}
@@ -120,9 +129,10 @@ func protectedFor(m *manifest.Manifest) []string {
 }
 
 var writeTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
-var readTools = map[string]bool{"Read": true, "Grep": true, "Glob": true, "NotebookRead": true}
+var readTools = map[string]bool{"Read": true, "Grep": true, "Glob": true, "NotebookRead": true, "LS": true}
 
-// PreTool blocks edits to protected paths, edits to existing rules, and judge access to claims.
+// PreTool blocks edits to protected paths and existing rules, privileged ws commands from
+// agent sessions, and restricts a judge to the project code and its own observations.
 func PreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 	if writeTools[in.ToolName] {
 		for _, fp := range filePaths(in) {
@@ -130,54 +140,134 @@ func PreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 			if !ok {
 				continue
 			}
-			if g, hit := matchAny(protectedFor(m), rel); hit {
-				fmt.Fprintf(stderr, "ws: %s está protegido (%s). Los agentes no modifican los checks, la configuración ni la evidencia. Si crees que hay que cambiarlo, explícaselo al humano y detente.\n", rel, g)
-				return ExitBlock
+			if strings.HasPrefix(strings.ToLower(rel), "rules/") {
+				// New rules and fixtures may be written (corrections become checks); existing
+				// rule definitions may not. The gate still requires a human to commit them.
+				if isExistingRuleFile(m, rel) {
+					fmt.Fprintf(stderr, "ws: %s es una regla existente. No se debilitan ni se amplían excepciones de reglas: arregla el código que la viola. Solo un humano edita reglas existentes.\n", rel)
+					return ExitBlock
+				}
+				continue
 			}
-			if isExistingRule(m, rel) {
-				fmt.Fprintf(stderr, "ws: %s es una regla existente. No se debilitan ni se amplían excepciones de reglas: arregla el código que la viola. Solo un humano edita reglas existentes.\n", rel)
+			if g, hit := matchAny(protectedFor(m), rel); hit {
+				fmt.Fprintf(stderr, "ws: %s está protegido (%s). Los agentes no modifican los checks, el verificador, la configuración ni la evidencia. Si crees que hay que cambiarlo, explícaselo al humano y detente.\n", rel, g)
 				return ExitBlock
 			}
 		}
 	}
-	if role() == "judge" {
-		var targets []string
-		if readTools[in.ToolName] || writeTools[in.ToolName] {
-			targets = filePaths(in)
-			if p, ok := in.ToolInput["pattern"].(string); ok && in.ToolName == "Glob" {
-				targets = append(targets, p)
+	if in.ToolName == "Bash" {
+		cmd, _ := in.ToolInput["command"].(string)
+		if privilegedRe.MatchString(cmd) {
+			fmt.Fprintln(stderr, "ws: `ws judge record`, `ws ship` y `ws loop` no se ejecutan desde una sesión de agente: el veredicto lo emite un juez independiente (`ws judge run`) y el ship lo hace el humano o el outer loop.")
+			return ExitBlock
+		}
+		low := strings.ToLower(cmd)
+		if mutatingRe.MatchString(cmd) {
+			for _, tok := range protectedTokens {
+				if strings.Contains(low, tok) {
+					fmt.Fprintf(stderr, "ws: este comando parece modificar una ruta protegida (%q). Los agentes no tocan checks, reglas existentes, verificador, configuración ni evidencia. Si hace falta, explícaselo al humano.\n", tok)
+					return ExitBlock
+				}
 			}
+		}
+	}
+	if role() == "judge" {
+		return judgePreTool(m, in, stderr)
+	}
+	return ExitAllow
+}
+
+// judgePreTool confines the judge: file tools only inside project code or its own evidence
+// (.ws/judge-evidence), and no shell access to verdicts, evidence or meta-repo history.
+func judgePreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
+	deny := func(what string) int {
+		fmt.Fprintf(stderr, "ws: el juez no puede acceder a %s. Revisa el código de los proyectos y observa el comportamiento tú mismo con los comandos indicados.\n", what)
+		return ExitBlock
+	}
+	allowed := func(abs string) bool {
+		if _, _, ok := m.ProjectForPath(abs); ok {
+			return true
+		}
+		rel, ok := relToRoot(m, abs)
+		if !ok {
+			return true // outside the workspace (toolchains, /tmp): not a claim about this work
+		}
+		low := strings.ToLower(rel)
+		return low == ".ws/judge-evidence" || strings.HasPrefix(low, ".ws/judge-evidence/")
+	}
+	if readTools[in.ToolName] || writeTools[in.ToolName] {
+		targets := filePaths(in)
+		if len(targets) == 0 && (in.ToolName == "Grep" || in.ToolName == "Glob" || in.ToolName == "LS") {
+			targets = []string{"."} // defaults to the session cwd
+		}
+		base := in.Cwd
+		if p, ok := in.ToolInput["path"].(string); ok && p != "" {
+			base = absFrom(in.Cwd, p)
+		}
+		if pat, ok := in.ToolInput["pattern"].(string); ok && in.ToolName == "Glob" {
+			targets = append(targets, absFrom(base, strings.SplitN(pat, "*", 2)[0]))
 		}
 		for _, t := range targets {
-			if rel, ok := relToRoot(m, absFrom(in.Cwd, t)); ok {
-				if _, hit := matchAny(judgeHidden, rel); hit || rel == ".ws" || rel == "initiatives" {
-					fmt.Fprintf(stderr, "ws: el juez no puede leer %s (veredictos y evidencia de otros). Observa el comportamiento tú mismo con los comandos indicados.\n", rel)
-					return ExitBlock
+			abs := absFrom(in.Cwd, t)
+			if !allowed(abs) {
+				rel, _ := relToRoot(m, abs)
+				if rel == "" {
+					rel = abs
 				}
+				return deny(rel + " (fuera del código de los proyectos)")
 			}
 		}
-		if in.ToolName == "Bash" {
-			cmd, _ := in.ToolInput["command"].(string)
-			for _, needle := range []string{".ws/judge", ".ws\\judge", ".ws/state", "/verdicts", "\\verdicts", "/evidence", "\\evidence"} {
-				if strings.Contains(cmd, needle) {
-					fmt.Fprintf(stderr, "ws: el juez no puede acceder a veredictos ni evidencia previa (%q). Ejecuta tú mismo build, tests y `ws verify`.\n", needle)
-					return ExitBlock
-				}
+	}
+	if in.ToolName == "Bash" {
+		cmd, _ := in.ToolInput["command"].(string)
+		low := strings.ReplaceAll(strings.ToLower(cmd), "judge-evidence", "")
+		for _, tok := range judgeBashTokens {
+			if strings.Contains(low, tok) {
+				return deny(fmt.Sprintf("veredictos, evidencia o estado previo (%q)", tok))
 			}
+		}
+		if _, _, inProject := m.ProjectForPath(absFrom(in.Cwd, ".")); !inProject && gitHistoryRe.MatchString(cmd) {
+			return deny("la historia git del meta-repo (corre git dentro de projects/<nombre>)")
 		}
 	}
 	return ExitAllow
 }
 
-func isExistingRule(m *manifest.Manifest, rel string) bool {
-	if !strings.HasPrefix(rel, "rules/") || strings.Count(rel, "/") != 1 {
+// isExistingRuleFile reports an existing file under rules/ that is not a fixture.
+func isExistingRuleFile(m *manifest.Manifest, rel string) bool {
+	if strings.Contains(strings.ToLower(rel), "/fixtures/") {
 		return false
 	}
-	if !(strings.HasSuffix(rel, ".yaml") || strings.HasSuffix(rel, ".yml")) {
-		return false
+	return existsFold(m.Root, rel)
+}
+
+// existsFold reports whether rel names an existing regular file, comparing each path
+// component case-insensitively (Windows and macOS treat Rules/X.yaml as rules/x.yaml).
+func existsFold(root, rel string) bool {
+	dir := root
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, part := range parts {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return false
+		}
+		found := ""
+		for _, e := range entries {
+			if strings.EqualFold(e.Name(), part) {
+				found = e.Name()
+				break
+			}
+		}
+		if found == "" {
+			return false
+		}
+		dir = filepath.Join(dir, found)
+		if i == len(parts)-1 {
+			st, err := os.Stat(dir)
+			return err == nil && st.Mode().IsRegular()
+		}
 	}
-	_, err := os.Stat(filepath.Join(m.Root, filepath.FromSlash(rel)))
-	return err == nil
+	return false
 }
 
 // PostEdit runs the rule engine on the file just edited, so the agent gets the rule's

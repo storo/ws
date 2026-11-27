@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
 )
 
 const defaultFuzzTimeout = 15 * time.Minute
@@ -103,6 +103,8 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				Source:      initiative.SourceFuzz,
 				Auto:        true,
 				DedupeKey:   fd.Key,
+				// The reproduction becomes a deterministic acceptance check: the gate re-runs it.
+				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout}},
 			})
 			if err != nil {
 				return findings, err
@@ -139,7 +141,7 @@ Salida del fuzzer (final):
 
 ## Criterios de aceptación
 
-- [ ] AC1: `+"`%[5]s`"+` termina con exit 0 en `+"`%[3]s`"+`.
+- [ ] AC1: `+"`%[5]s`"+` termina con exit 0 en `+"`%[3]s`"+` (ws lo re-ejecuta como criterio de aceptación determinista antes de abrir el gate).
 - [ ] AC2: existe un test de regresión determinista que ejercita el input que fallaba, falla sin el fix y pasa con él.
 - [ ] AC3: `+"`ws check`"+` pasa para `+"`%[1]s`"+` y sus dependientes, sin desactivar reglas ni checks.
 `, p.Name, f.Name, p.Path, fd.ExitCode, f.Run, tail)

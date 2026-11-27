@@ -9,15 +9,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/check"
-	"github.com/voidlab/ws/internal/gate"
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/judge"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/run"
-	"github.com/voidlab/ws/internal/verify"
-	"github.com/voidlab/ws/internal/workspace"
+	"github.com/storo/ws/internal/check"
+	"github.com/storo/ws/internal/gate"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/judge"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
+	"github.com/storo/ws/internal/verify"
+	"github.com/storo/ws/internal/workspace"
 )
 
 // maxFixAttempts bounds implementer retries when deterministic checks still fail,
@@ -128,23 +128,13 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 				fixed = true
 				break
 			}
+			fmt.Fprintf(out, "  ✗ checks deterministas fallan:\n    %s\n", strings.ReplaceAll(strings.TrimRight(problems, "\n"), "\n", "\n    "))
 			feedback = "Los checks deterministas siguen fallando. Arregla la causa raíz:\n\n" + problems
 		}
 		if !fixed {
 			return result(initiative.StatusNeedsHuman, fmt.Sprintf("checks/verify siguen fallando tras %d intentos", maxFixAttempts))
 		}
-		packet, round, err := judge.Packet(m, in)
-		if err != nil {
-			return result(initiative.StatusNeedsHuman, err.Error())
-		}
-		fmt.Fprintf(out, "· juez ciego ronda %d (contexto limpio)\n", round)
-		r := run.Shell(m.Agent.Judge, run.Opts{Dir: m.Root, Stdin: strings.NewReader(packet), Timeout: timeout,
-			Env: map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
-		output := r.Stdout
-		if r.Err != nil || r.ExitCode != 0 {
-			output += fmt.Sprintf("\n\nws: el comando del juez terminó con exit %d %v", r.ExitCode, r.Err)
-		}
-		v, err := judge.Record(m, in, output)
+		v, err := judge.Run(m, in, m.Agent.Judge, timeout, out)
 		if err != nil {
 			return result(initiative.StatusNeedsHuman, err.Error())
 		}
@@ -219,7 +209,7 @@ func commitScope(m *manifest.Manifest, in *initiative.Initiative, attempt int) e
 // failure description, or "" when everything passes.
 func deterministic(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) string {
 	scope := in.Scope(m)
-	rep := check.Run(m, check.Options{Projects: scope})
+	rep := check.Run(m, check.Options{Projects: scope, Accept: in.Accept})
 	if !rep.OK {
 		return rep.Text()
 	}

@@ -15,19 +15,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/check"
-	"github.com/voidlab/ws/internal/gate"
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/hook"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/judge"
-	"github.com/voidlab/ws/internal/loop"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/rules"
-	"github.com/voidlab/ws/internal/run"
-	"github.com/voidlab/ws/internal/scaffold"
-	"github.com/voidlab/ws/internal/verify"
-	"github.com/voidlab/ws/internal/workspace"
+	"github.com/storo/ws/internal/check"
+	"github.com/storo/ws/internal/gate"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/hook"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/integrity"
+	"github.com/storo/ws/internal/judge"
+	"github.com/storo/ws/internal/loop"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/rules"
+	"github.com/storo/ws/internal/run"
+	"github.com/storo/ws/internal/scaffold"
+	"github.com/storo/ws/internal/verify"
+	"github.com/storo/ws/internal/workspace"
 )
 
 var version = "0.1.0"
@@ -63,7 +64,7 @@ Pirámide
   verify <id> [--project a,b]        verificación runtime con evidencia
 
 Iniciativas
-  initiative new <título> --projects a,b [--requirement-file F] [--auto]
+  initiative new <título> --projects a,b [--requirement-file F] [--accept p=cmd] [--auto]
   initiative list [--json] | show <id> | start <id> | commit <id> [-m msg]
 
 Juez ciego, gate y ship
@@ -123,9 +124,26 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "doctor":
 		return cmdDoctor(stdout)
 	}
+	switch {
+	case cmd == "ship" || cmd == "loop":
+		if err := refuseInAgent(cmd); err != nil {
+			return err
+		}
+	case cmd == "judge" && len(rest) > 0 && rest[0] == "record":
+		if err := refuseInAgent("judge record"); err != nil {
+			return err
+		}
+	}
 	m, err := manifest.LoadFrom(".")
 	if err != nil {
 		return err
+	}
+	// Claims hidden from an interrupted judge come back before anything reads them.
+	// A judge's own ws commands must not undo the hiding.
+	if os.Getenv("WS_ROLE") != "judge" {
+		if err := integrity.Restore(m.Root); err != nil {
+			return err
+		}
 	}
 	switch cmd {
 	case "project":
@@ -363,17 +381,28 @@ func cmdAffected(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(a.All) == 0 {
 		fmt.Fprintln(out, "(ningún proyecto con cambios respecto a su rama base)")
 	}
+	missing := map[string]bool{}
+	for _, n := range a.Missing {
+		missing[n] = true
+	}
+	inScope := map[string]bool{}
 	for _, n := range a.All {
-		if files, ok := a.Changed[n]; ok {
-			fmt.Fprintf(out, "%s (cambiado, %d archivo(s))\n", n, len(files))
-		} else if _, isErr := a.Errors[n]; isErr {
+		inScope[n] = true
+		switch {
+		case a.Changed[n] != nil:
+			fmt.Fprintf(out, "%s (cambiado, %d archivo(s))\n", n, len(a.Changed[n]))
+		case a.Errors[n] != "":
 			fmt.Fprintf(out, "%s (sin base para comparar: %s)\n", n, a.Errors[n])
-		} else {
+		case missing[n]:
+			fmt.Fprintf(out, "%s (dependiente, NO CLONADO: `ws check --affected` fallará hasta `ws sync %s`)\n", n, n)
+		default:
 			fmt.Fprintf(out, "%s (dependiente)\n", n)
 		}
 	}
 	for _, n := range a.Missing {
-		fmt.Fprintf(out, "%s (no clonado)\n", n)
+		if !inScope[n] {
+			fmt.Fprintf(out, "%s (no clonado; sus cambios no se pueden detectar)\n", n)
+		}
 	}
 	return nil
 }
@@ -407,6 +436,7 @@ func cmdCheck(m *manifest.Manifest, args []string, out, stderr io.Writer) error 
 		return usagef("%v", err)
 	}
 	var scope []string
+	var accept []initiative.Accept
 	switch {
 	case *affected:
 		a := workspace.ComputeAffected(m)
@@ -420,6 +450,7 @@ func cmdCheck(m *manifest.Manifest, args []string, out, stderr io.Writer) error 
 			return err
 		}
 		scope = in.Scope(m)
+		accept = in.Accept
 	case len(projects) > 0:
 		if err := workspace.ValidateNames(m, projects); err != nil {
 			return err
@@ -428,7 +459,7 @@ func cmdCheck(m *manifest.Manifest, args []string, out, stderr io.Writer) error 
 	default:
 		scope = m.TopoOrder(m.Names())
 	}
-	o := check.Options{Projects: scope, Layers: layers}
+	o := check.Options{Projects: scope, Layers: layers, Accept: accept}
 	if *verbose {
 		o.Verbose = stderr
 	}
@@ -534,12 +565,22 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 		reqFile := fs.String("requirement-file", "", "")
 		reqText := fs.String("requirement", "", "")
 		auto := fs.Bool("auto", false, "")
+		var accepts repeat
+		fs.Var(&accepts, "accept", "")
 		pos, err := parse(fs, args[1:])
 		if err != nil {
 			return err
 		}
 		if len(pos) == 0 {
-			return usagef("uso: ws initiative new <título> --projects a,b [--requirement-file F]")
+			return usagef("uso: ws initiative new <título> --projects a,b [--requirement-file F] [--accept proyecto=comando]")
+		}
+		var acc []initiative.Accept
+		for _, a := range accepts {
+			proj, cmdline, ok := strings.Cut(a, "=")
+			if !ok || strings.TrimSpace(proj) == "" || strings.TrimSpace(cmdline) == "" {
+				return usagef("--accept espera proyecto=comando (recibido %q)", a)
+			}
+			acc = append(acc, initiative.Accept{Project: strings.TrimSpace(proj), Run: strings.TrimSpace(cmdline)})
 		}
 		if *reqFile != "" && *reqText != "" {
 			return usagef("usa --requirement-file o --requirement, no ambos")
@@ -552,7 +593,7 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 			}
 			req = string(b)
 		}
-		in, err := initiative.New(m, initiative.NewOptions{Title: strings.Join(pos, " "), Projects: projects, Requirement: req, Auto: *auto})
+		in, err := initiative.New(m, initiative.NewOptions{Title: strings.Join(pos, " "), Projects: projects, Requirement: req, Auto: *auto, Accept: acc})
 		if err != nil {
 			return err
 		}
@@ -598,6 +639,9 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 		req, _ := in.Requirement()
 		fmt.Fprintf(out, "id: %s\ntítulo: %s\nestado: %s\norigen: %s\nproyectos: %s\nalcance (con dependientes): %s\nrama: %s\n",
 			in.ID, in.Title, in.Status, in.Source, strings.Join(in.Projects, ", "), strings.Join(in.Scope(m), ", "), in.Branch)
+		for _, a := range in.Accept {
+			fmt.Fprintf(out, "aceptación %s: %s\n", a.Project, a.Run)
+		}
 		for p, u := range in.PRs {
 			fmt.Fprintf(out, "PR %s: %s\n", p, u)
 		}
@@ -689,6 +733,11 @@ func cmdJudge(m *manifest.Manifest, args []string, stdin io.Reader, out, stderr 
 		return usagef("uso: ws judge packet|record|run|status <id>")
 	}
 	sub := args[0]
+	if sub == "record" {
+		if err := refuseInAgent("judge record"); err != nil {
+			return err
+		}
+	}
 	fs := flag.NewFlagSet("judge "+sub, flag.ContinueOnError)
 	outFile := fs.String("out", "", "")
 	inFile := fs.String("file", "", "")
@@ -729,7 +778,7 @@ func cmdJudge(m *manifest.Manifest, args []string, stdin io.Reader, out, stderr 
 		if err != nil {
 			return err
 		}
-		v, err := judge.Record(m, in, string(b))
+		v, err := judge.Record(m, in, string(b), true)
 		if err != nil {
 			return err
 		}
@@ -742,19 +791,7 @@ func cmdJudge(m *manifest.Manifest, args []string, stdin io.Reader, out, stderr 
 		if strings.TrimSpace(m.Agent.Judge) == "" {
 			return errors.New("ws.yaml: falta agent.judge")
 		}
-		packet, round, err := judge.Packet(m, in)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stderr, "· juez ciego ronda %d (proceso nuevo, WS_ROLE=judge)…\n", round)
-		r := run.Shell(m.Agent.Judge, run.Opts{Dir: m.Root, Stdin: strings.NewReader(packet),
-			Timeout: run.ParseTimeout(m.Agent.Timeout, 45*time.Minute),
-			Env:     map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
-		output := r.Stdout
-		if !r.OK() {
-			output += fmt.Sprintf("\n\nws: el comando del juez terminó con exit %d %v\n%s", r.ExitCode, r.Err, run.Tail(r.Output, 20))
-		}
-		v, err := judge.Record(m, in, output)
+		v, err := judge.Run(m, in, m.Agent.Judge, run.ParseTimeout(m.Agent.Timeout, 45*time.Minute), stderr)
 		if err != nil {
 			return err
 		}
@@ -803,6 +840,20 @@ func cmdGate(m *manifest.Manifest, args []string, out io.Writer) error {
 		return errFailed
 	}
 	fmt.Fprintf(out, "✓ gate abierto para %s: checks en verde, evidencia vigente y PASS del juez sobre el código actual\n", in.ID)
+	return nil
+}
+
+// agentSession reports that ws runs inside a coding-agent session (Claude Code sets
+// CLAUDECODE=1 for every command it runs) or as a headless agent launched by ws.
+func agentSession() bool {
+	return os.Getenv("CLAUDECODE") != "" || os.Getenv("WS_ROLE") != ""
+}
+
+// refuseInAgent blocks commands that certify or ship work from being run by an agent.
+func refuseInAgent(cmd string) error {
+	if agentSession() {
+		return fmt.Errorf("`ws %s` no se puede ejecutar desde una sesión de agente (CLAUDECODE/WS_ROLE presentes): lo ejecuta el humano en su terminal o el outer loop en CI", cmd)
+	}
 	return nil
 }
 

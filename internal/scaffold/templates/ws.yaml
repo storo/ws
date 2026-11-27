@@ -4,9 +4,13 @@ base_branch: main
 
 # Agentes que usa `ws loop` (outer loop). Reciben el prompt por stdin y corren desde la raíz.
 agent:
-  implement: claude -p --permission-mode acceptEdits
-  # El juez corre con WS_ROLE=judge: los hooks le ocultan veredictos y evidencia previos.
-  judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"
+  # El implementador necesita Bash para correr `ws check` y `ws verify`; los hooks siguen
+  # bloqueando ediciones a lo protegido y los comandos que certifican o shipean.
+  implement: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Edit,Write,MultiEdit,Grep,Glob"
+  # El juez corre con WS_ROLE=judge en un proceso nuevo: no puede editar, los veredictos y la
+  # evidencia previos se mueven fuera del workspace mientras juzga y los hooks lo confinan
+  # al código de los proyectos.
+  judge: claude -p --allowedTools "Bash,Read,Grep,Glob" --disallowedTools "Edit,Write,MultiEdit,NotebookEdit"
   max_judge_rounds: 3
   timeout: 45m
 

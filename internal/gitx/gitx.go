@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/run"
 )
 
 const timeout = 5 * time.Minute

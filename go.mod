@@ -1,4 +1,4 @@
-module github.com/voidlab/ws
+module github.com/storo/ws
 
 go 1.22
 

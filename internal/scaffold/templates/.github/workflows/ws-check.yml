@@ -9,7 +9,7 @@ on:
 
 env:
   # Ajusta al módulo donde publicaste la herramienta ws.
-  WS_MODULE: github.com/voidlab/ws/cmd/ws@latest
+  WS_MODULE: github.com/storo/ws/cmd/ws@latest
 
 jobs:
   check:

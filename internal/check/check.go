@@ -8,10 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/rules"
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/rules"
+	"github.com/storo/ws/internal/run"
 )
 
 const defaultCheckTimeout = 20 * time.Minute
@@ -19,7 +20,9 @@ const defaultCheckTimeout = 20 * time.Minute
 type Options struct {
 	Projects []string // in dependency order
 	Layers   []string // subset of rules, static; empty = both
-	Verbose  io.Writer
+	// Accept are an initiative's deterministic acceptance commands (run with the static layer).
+	Accept  []initiative.Accept
+	Verbose io.Writer
 }
 
 type CheckResult struct {
@@ -132,6 +135,24 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				}
 				r := run.Shell(c.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(c.Timeout, defaultCheckTimeout), Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
 				cr := CheckResult{Name: c.Name, Layer: c.Layer, Command: c.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
+				if r.Err != nil {
+					cr.Error = r.Err.Error()
+				}
+				if !cr.OK {
+					cr.OutputTail = run.Tail(r.Output, 60)
+					pr.OK = false
+				}
+				pr.Checks = append(pr.Checks, cr)
+			}
+			for _, a := range o.Accept {
+				if a.Project != name {
+					continue
+				}
+				if o.Verbose != nil {
+					fmt.Fprintf(o.Verbose, "· %s: aceptación (%s)\n", name, a.Run)
+				}
+				r := run.Shell(a.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(a.Timeout, defaultCheckTimeout), Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
+				cr := CheckResult{Name: "aceptación", Layer: "accept", Command: a.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
 				if r.Err != nil {
 					cr.Error = r.Err.Error()
 				}

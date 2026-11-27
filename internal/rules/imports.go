@@ -20,9 +20,12 @@ var (
 	jsFrom    = regexp.MustCompile(`(?m)\b(?:import|export)\b[^'"` + "`" + `;]*?\bfrom\s*['"]([^'"]+)['"]`)
 	jsBare    = regexp.MustCompile(`(?m)^\s*import\s*['"]([^'"]+)['"]`)
 	jsRequire = regexp.MustCompile(`\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)`)
+	// Template literals without interpolation are static specifiers too.
+	jsTemplate = regexp.MustCompile("\\b(?:require|import)\\s*\\(\\s*`([^`$]+)`\\s*\\)")
 
-	pyImport = regexp.MustCompile(`(?m)^\s*import\s+([A-Za-z0-9_.]+)`)
-	pyFrom   = regexp.MustCompile(`(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\b`)
+	pyImportLine = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+([^\n#;]+)`)
+	pyModule     = regexp.MustCompile(`[A-Za-z0-9_.]+`)
+	pyFrom       = regexp.MustCompile(`(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\b`)
 )
 
 var jsExts = map[string]bool{".js": true, ".jsx": true, ".ts": true, ".tsx": true, ".mjs": true, ".cjs": true, ".mts": true, ".cts": true, ".vue": true, ".svelte": true}
@@ -46,8 +49,22 @@ func ExtractImports(file string, content string) []Import {
 		add(jsFrom, 0, content)
 		add(jsBare, 0, content)
 		add(jsRequire, 0, content)
+		add(jsTemplate, 0, content)
 	case ext == ".py":
-		add(pyImport, 0, content)
+		// `import a, b.c as d`: every module in the list counts.
+		for _, m := range pyImportLine.FindAllStringSubmatchIndex(content, -1) {
+			list := content[m[2]:m[3]]
+			pos := 0
+			for _, part := range strings.Split(list, ",") {
+				name := strings.Fields(strings.TrimSpace(part))
+				if len(name) > 0 {
+					if loc := pyModule.FindStringIndex(part); loc != nil {
+						out = append(out, Import{Spec: part[loc[0]:loc[1]], Offset: m[2] + pos + loc[0]})
+					}
+				}
+				pos += len(part) + 1
+			}
+		}
 		add(pyFrom, 0, content)
 	}
 	return dedupe(out)

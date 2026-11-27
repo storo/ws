@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
-	"github.com/voidlab/ws/internal/check"
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/judge"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/run"
-	"github.com/voidlab/ws/internal/verify"
+	"github.com/storo/ws/internal/check"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/integrity"
+	"github.com/storo/ws/internal/judge"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
+	"github.com/storo/ws/internal/verify"
 )
 
 // Evaluate returns every reason the initiative cannot merge. Empty means the gate is open.
@@ -63,7 +66,12 @@ func Evaluate(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []
 	if !anyAhead {
 		add("ningún proyecto de la iniciativa tiene commits nuevos sobre su rama base")
 	}
-	rep := check.Run(m, check.Options{Projects: scope})
+	if dirty, err := integrity.UncommittedConfig(m.Root); err != nil {
+		add("%v", err)
+	} else if len(dirty) > 0 {
+		add("configuración protegida con cambios sin commitear en el meta-repo (%s): un humano debe revisarla y commitearla", strings.Join(dirty, ", "))
+	}
+	rep := check.Run(m, check.Options{Projects: scope, Accept: in.Accept})
 	if !rep.OK {
 		add("ws check falla:\n%s", indent(rep.Text()))
 	}
@@ -96,7 +104,11 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 	if problems := Evaluate(m, in, out); len(problems) > 0 {
 		return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
 	}
-	body, err := prBody(m, in)
+	pub, err := publishEvidence(m, in, o.DryRun, out)
+	if err != nil {
+		return err
+	}
+	body, err := prBody(m, in, pub)
 	if err != nil {
 		return err
 	}
@@ -170,7 +182,69 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 	return in.Save()
 }
 
-func prBody(m *manifest.Manifest, in *initiative.Initiative) (string, error) {
+// published tells the PR body where reviewers can open the evidence.
+type published struct {
+	WebBase string // e.g. https://github.com/owner/repo (empty if the meta-repo has no GitHub origin)
+	SHA     string // meta-repo commit holding initiatives/<id>
+}
+
+func (p published) link(rel string) string {
+	if p.WebBase == "" || p.SHA == "" {
+		return "`" + rel + "`"
+	}
+	return fmt.Sprintf("[%s](%s/blob/%s/%s)", path.Base(rel), p.WebBase, p.SHA, rel)
+}
+
+func (p published) image(rel string) string {
+	if p.WebBase == "" || p.SHA == "" {
+		return ""
+	}
+	return fmt.Sprintf("![%s](%s/blob/%s/%s?raw=true)", path.Base(rel), p.WebBase, p.SHA, rel)
+}
+
+var githubRe = regexp.MustCompile(`^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$`)
+
+// publishEvidence commits initiatives/<id> (requirement, evidence, verdicts) to the meta-repo
+// and pushes it, so reviewers of every project PR can open screenshots, videos and logs.
+func publishEvidence(m *manifest.Manifest, in *initiative.Initiative, dryRun bool, out io.Writer) (published, error) {
+	var pub published
+	relDir := "initiatives/" + in.ID
+	if dryRun {
+		fmt.Fprintf(out, "(dry-run) meta-repo: git add %s && git commit && git push origin HEAD\n", relDir)
+		return pub, nil
+	}
+	gitm := func(args ...string) run.Result { return run.Exec(run.Opts{Dir: m.Root}, "git", args...) }
+	if r := gitm("add", "--", relDir); !r.OK() {
+		return pub, fmt.Errorf("meta-repo: git add %s: %s", relDir, strings.TrimSpace(r.Output))
+	}
+	if r := gitm("diff", "--cached", "--quiet", "--", relDir); r.ExitCode == 1 {
+		if r := gitm("commit", "-m", fmt.Sprintf("ws(%s): requerimiento, evidencia y veredicto", in.ID), "--", relDir); !r.OK() {
+			return pub, fmt.Errorf("meta-repo: commit de la evidencia: %s", strings.TrimSpace(r.Output))
+		}
+	} else if !r.OK() {
+		return pub, fmt.Errorf("meta-repo: git diff --cached: %s", strings.TrimSpace(r.Output))
+	}
+	head := gitm("rev-parse", "HEAD")
+	if !head.OK() {
+		return pub, fmt.Errorf("meta-repo: %s", strings.TrimSpace(head.Output))
+	}
+	pub.SHA = strings.TrimSpace(head.Stdout)
+	origin := gitm("remote", "get-url", "origin")
+	if !origin.OK() {
+		fmt.Fprintf(out, "• meta-repo sin remote origin: evidencia commiteada localmente (%s); los PRs la referencian por ruta\n", short(pub.SHA))
+		return pub, nil
+	}
+	if r := gitm("push", "origin", "HEAD"); !r.OK() {
+		return pub, fmt.Errorf("meta-repo: no se pudo publicar la evidencia (git push origin HEAD): %s", strings.TrimSpace(r.Output))
+	}
+	if mm := githubRe.FindStringSubmatch(strings.TrimSpace(origin.Stdout)); mm != nil {
+		pub.WebBase = "https://github.com/" + mm[1] + "/" + mm[2]
+	}
+	fmt.Fprintf(out, "✓ evidencia publicada en el meta-repo (%s)\n", short(pub.SHA))
+	return pub, nil
+}
+
+func prBody(m *manifest.Manifest, in *initiative.Initiative, pub published) (string, error) {
 	req, err := in.Requirement()
 	if err != nil {
 		return "", err
@@ -196,8 +270,19 @@ func prBody(m *manifest.Manifest, in *initiative.Initiative) (string, error) {
 		}
 		any = true
 		fmt.Fprintf(&b, "**%s** @ `%s` (fingerprint `%s`)\n", name, short(ev.Head), ev.Fingerprint)
+		images := 0
 		for _, s := range ev.Steps {
-			fmt.Fprintf(&b, "- %s: exit %d, %d archivo(s) en `initiatives/%s/evidence/%s/%s/`\n", s.Name, s.ExitCode, len(s.Files), in.ID, name, s.Name)
+			fmt.Fprintf(&b, "- **%s**: exit %d\n", s.Name, s.ExitCode)
+			for _, f := range s.Files {
+				rel := fmt.Sprintf("initiatives/%s/evidence/%s/%s", in.ID, name, f.Path)
+				fmt.Fprintf(&b, "  - %s\n", pub.link(rel))
+				if strings.HasSuffix(strings.ToLower(f.Path), ".png") && images < 12 {
+					if img := pub.image(rel); img != "" {
+						fmt.Fprintf(&b, "\n    %s\n\n", img)
+						images++
+					}
+				}
+			}
 		}
 	}
 	if !any {

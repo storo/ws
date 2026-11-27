@@ -20,10 +20,10 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/voidlab/ws/internal/gitx"
-	"github.com/voidlab/ws/internal/initiative"
-	"github.com/voidlab/ws/internal/manifest"
-	"github.com/voidlab/ws/internal/run"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
 )
 
 const (
@@ -206,8 +206,14 @@ func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Pro
 		}
 		env["WS_FEATURE_MAP"] = fmJSON
 	}
+	var srv *server
 	if v.Start != "" {
-		srv, err := startServer(v.Start, dir, env, filepath.Join(evDir, "server.log"))
+		if v.ReadyURL != "" && responds(v.ReadyURL) {
+			fail("otro proceso ya responde en %s antes de arrancar `%s`: la evidencia no vendría del código actual. Detén ese proceso y vuelve a verificar", v.ReadyURL, v.Start)
+			return ev
+		}
+		var err error
+		srv, err = startServer(v.Start, dir, env, filepath.Join(evDir, "server.log"))
 		if err != nil {
 			fail("no arrancó `%s`: %v", v.Start, err)
 			return ev
@@ -246,6 +252,9 @@ func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Pro
 			fail("step %s falló (exit %d): %s", s.Name, r.ExitCode, strings.ReplaceAll(run.Tail(r.Output, 15), "\n", "\n      "))
 		}
 		ev.Steps = append(ev.Steps, se)
+	}
+	if srv != nil && srv.exited() {
+		fail("el servidor `%s` terminó durante la verificación (ver server.log): la evidencia no proviene de él", v.Start)
 	}
 	after, err := gitx.Fingerprint(dir)
 	if err != nil {
@@ -333,12 +342,28 @@ func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Proje
 		if !s.OK {
 			return fmt.Errorf("step %s falló", s.Name)
 		}
+		// evidence.json is checked against the disk, not trusted: the recorded file list must
+		// match exactly what exists, include the step's output.log, and every hash must match.
+		onDisk, err := hashFiles(evDir, filepath.Join(evDir, s.Name))
+		if err != nil {
+			return fmt.Errorf("no se pudo leer la evidencia del step %s: %v", s.Name, err)
+		}
+		recorded := map[string]FileRef{}
 		for _, f := range s.Files {
-			sum, _, err := hashFile(filepath.Join(evDir, filepath.FromSlash(f.Path)))
-			if err != nil {
-				return fmt.Errorf("falta el archivo de evidencia %s", f.Path)
+			recorded[f.Path] = f
+		}
+		if _, ok := recorded[s.Name+"/output.log"]; !ok {
+			return fmt.Errorf("evidence.json del step %s no registra output.log: evidencia alterada, vuelve a verificar", s.Name)
+		}
+		if len(onDisk) != len(recorded) {
+			return fmt.Errorf("los archivos de evidencia del step %s no coinciden con evidence.json (%d en disco, %d registrados): vuelve a verificar", s.Name, len(onDisk), len(recorded))
+		}
+		for _, f := range onDisk {
+			r, ok := recorded[f.Path]
+			if !ok {
+				return fmt.Errorf("el archivo de evidencia %s no está registrado en evidence.json", f.Path)
 			}
-			if sum != f.SHA256 {
+			if r.SHA256 != f.SHA256 {
 				return fmt.Errorf("el archivo de evidencia %s fue modificado después de la verificación", f.Path)
 			}
 		}
@@ -349,6 +374,27 @@ func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Proje
 type server struct {
 	done chan error
 	stop func()
+}
+
+// exited reports whether the server process already ended (without consuming the result).
+func (s *server) exited() bool {
+	select {
+	case err := <-s.done:
+		s.done <- err
+		return true
+	default:
+		return false
+	}
+}
+
+func responds(url string) bool {
+	client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Get(url)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return true
 }
 
 func startServer(line, dir string, env map[string]string, logPath string) (*server, error) {

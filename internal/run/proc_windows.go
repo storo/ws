@@ -16,12 +16,13 @@ func configure(cmd *exec.Cmd) {
 	}
 }
 
-// KillTree terminates a started process and its children.
+// KillTree terminates a started process and its children. Console processes (node, python,
+// go run) ignore a graceful taskkill, so it is forced: /T /F is synchronous on Windows.
 func KillTree(cmd *exec.Cmd) {
 	if cmd.Process == nil {
 		return
 	}
-	_ = exec.Command("taskkill", "/T", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
 }
 
 // ForceKillTree kills a process tree without grace.
