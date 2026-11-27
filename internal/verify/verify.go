@@ -1,0 +1,424 @@
+// Package verify is the runtime layer: it boots each project, drives it through its
+// feature map and stores evidence bound to the exact code fingerprint that produced it.
+package verify
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/voidlab/ws/internal/gitx"
+	"github.com/voidlab/ws/internal/initiative"
+	"github.com/voidlab/ws/internal/manifest"
+	"github.com/voidlab/ws/internal/run"
+)
+
+const (
+	EvidenceFile       = "evidence.json"
+	defaultReady       = 90 * time.Second
+	defaultStepTimeout = 20 * time.Minute
+)
+
+type FileRef struct {
+	Path   string `json:"path"` // relative to the project evidence dir
+	SHA256 string `json:"sha256"`
+	Bytes  int64  `json:"bytes"`
+}
+
+type StepEvidence struct {
+	Name       string    `json:"name"`
+	Command    string    `json:"command"`
+	ExitCode   int       `json:"exit_code"`
+	DurationMs int64     `json:"duration_ms"`
+	TimedOut   bool      `json:"timed_out,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	OK         bool      `json:"ok"`
+	Files      []FileRef `json:"files"`
+}
+
+type Evidence struct {
+	Project     string         `json:"project"`
+	Initiative  string         `json:"initiative"`
+	Head        string         `json:"head"`
+	Fingerprint string         `json:"fingerprint"`
+	Created     time.Time      `json:"created"`
+	Server      string         `json:"server,omitempty"`
+	Steps       []StepEvidence `json:"steps"`
+	OK          bool           `json:"ok"`
+	Problems    []string       `json:"problems,omitempty"`
+}
+
+// Feature map: what a user can do, so agents verify behaviour from the user's point of view.
+type FeatureMap struct {
+	Features []Feature `yaml:"features" json:"features"`
+}
+
+type Feature struct {
+	ID          string           `yaml:"id" json:"id"`
+	Description string           `yaml:"description" json:"description"`
+	Path        string           `yaml:"path" json:"path"`
+	Steps       []map[string]any `yaml:"steps,omitempty" json:"steps,omitempty"`
+}
+
+func LoadFeatureMap(path string) (*FeatureMap, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var fm FeatureMap
+	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fm); err != nil {
+		return nil, fmt.Errorf("feature map %s inválido: %w", path, err)
+	}
+	ids := map[string]bool{}
+	for _, f := range fm.Features {
+		if f.ID == "" || f.Description == "" {
+			return nil, fmt.Errorf("feature map %s: cada feature necesita id y description", path)
+		}
+		if ids[f.ID] {
+			return nil, fmt.Errorf("feature map %s: id %q duplicado", path, f.ID)
+		}
+		ids[f.ID] = true
+	}
+	if len(fm.Features) == 0 {
+		return nil, fmt.Errorf("feature map %s no tiene features", path)
+	}
+	return &fm, nil
+}
+
+// ProjectEvidenceDir is where the implementer's evidence lives; the gate only trusts this one.
+func ProjectEvidenceDir(in *initiative.Initiative, project string) string {
+	return filepath.Join(in.EvidenceDir(), project)
+}
+
+// runEvidenceDir isolates a judge's own verification run (WS_ROLE=judge) from the
+// implementer's evidence, so the judge observes behaviour itself instead of reading claims.
+func runEvidenceDir(m *manifest.Manifest, in *initiative.Initiative, project string) string {
+	if os.Getenv("WS_ROLE") == "judge" {
+		return filepath.Join(m.Root, ".ws", "judge-evidence", in.ID, project)
+	}
+	return ProjectEvidenceDir(in, project)
+}
+
+// Run verifies every project in scope that declares `verify`. Projects without verify are reported.
+func Run(m *manifest.Manifest, in *initiative.Initiative, only []string, out io.Writer) ([]*Evidence, error) {
+	scope := in.Scope(m)
+	if len(only) > 0 {
+		scope = m.TopoOrder(only)
+	}
+	var results []*Evidence
+	for _, name := range scope {
+		p, ok := m.Project(name)
+		if !ok {
+			return results, fmt.Errorf("proyecto %q no existe", name)
+		}
+		if p.Verify == nil {
+			fmt.Fprintf(out, "• %s: sin verify en ws.yaml (sin verificación runtime)\n", name)
+			continue
+		}
+		ev := runProject(m, in, p, out)
+		results = append(results, ev)
+		mark := "✓"
+		if !ev.OK {
+			mark = "✗"
+		}
+		fmt.Fprintf(out, "%s %s: evidencia en %s\n", mark, name, rel(m.Root, runEvidenceDir(m, in, name)))
+		for _, pr := range ev.Problems {
+			fmt.Fprintf(out, "    ✗ %s\n", pr)
+		}
+	}
+	return results, nil
+}
+
+func rel(root, p string) string {
+	r, err := filepath.Rel(root, p)
+	if err != nil {
+		return p
+	}
+	return filepath.ToSlash(r)
+}
+
+func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, out io.Writer) *Evidence {
+	ev := &Evidence{Project: p.Name, Initiative: in.ID, Created: time.Now().UTC(), Steps: []StepEvidence{}}
+	dir := m.Dir(p)
+	evDir := runEvidenceDir(m, in, p.Name)
+	fail := func(format string, a ...any) {
+		ev.Problems = append(ev.Problems, fmt.Sprintf(format, a...))
+	}
+	defer func() {
+		ev.OK = len(ev.Problems) == 0
+		if err := writeEvidence(evDir, ev); err != nil {
+			ev.OK = false
+			ev.Problems = append(ev.Problems, "no se pudo escribir evidence.json: "+err.Error())
+		}
+	}()
+	if !gitx.IsRepo(dir) {
+		fail("proyecto no clonado (ws sync)")
+		return ev
+	}
+	var err error
+	if ev.Head, err = gitx.HeadSHA(dir); err != nil {
+		fail("%v", err)
+		return ev
+	}
+	if ev.Fingerprint, err = gitx.Fingerprint(dir); err != nil {
+		fail("%v", err)
+		return ev
+	}
+	if err := os.RemoveAll(evDir); err != nil {
+		fail("no se pudo limpiar evidencia previa: %v", err)
+		return ev
+	}
+	if err := os.MkdirAll(evDir, 0o755); err != nil {
+		fail("%v", err)
+		return ev
+	}
+	v := p.Verify
+	env := map[string]string{"WS_PROJECT": p.Name, "WS_INITIATIVE": in.ID, "WS_ROOT": m.Root, "WS_BASE_URL": v.BaseURL}
+	for k, val := range v.Env {
+		env[k] = val
+	}
+	if v.FeatureMap != "" {
+		fm, err := LoadFeatureMap(filepath.Join(dir, filepath.FromSlash(v.FeatureMap)))
+		if err != nil {
+			fail("%v", err)
+			return ev
+		}
+		fmJSON := filepath.Join(evDir, "feature-map.json")
+		b, _ := json.MarshalIndent(fm, "", "  ")
+		if err := os.WriteFile(fmJSON, b, 0o644); err != nil {
+			fail("%v", err)
+			return ev
+		}
+		env["WS_FEATURE_MAP"] = fmJSON
+	}
+	if v.Start != "" {
+		srv, err := startServer(v.Start, dir, env, filepath.Join(evDir, "server.log"))
+		if err != nil {
+			fail("no arrancó `%s`: %v", v.Start, err)
+			return ev
+		}
+		ev.Server = v.Start
+		defer srv.stop()
+		if v.ReadyURL != "" {
+			if err := srv.waitReady(v.ReadyURL, run.ParseTimeout(v.ReadyTimeout, defaultReady)); err != nil {
+				fail("%v (ver server.log)", err)
+				return ev
+			}
+		}
+	}
+	for _, s := range v.Steps {
+		stepDir := filepath.Join(evDir, s.Name)
+		if err := os.MkdirAll(stepDir, 0o755); err != nil {
+			fail("%v", err)
+			return ev
+		}
+		stepEnv := map[string]string{"WS_EVIDENCE_DIR": stepDir}
+		for k, val := range env {
+			stepEnv[k] = val
+		}
+		fmt.Fprintf(out, "· %s: verify %s (%s)\n", p.Name, s.Name, s.Run)
+		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
+		_ = os.WriteFile(filepath.Join(stepDir, "output.log"), []byte(r.Output), 0o644)
+		se := StepEvidence{Name: s.Name, Command: s.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
+		if r.Err != nil {
+			se.Error = r.Err.Error()
+		}
+		se.Files, err = hashFiles(evDir, stepDir)
+		if err != nil {
+			fail("%v", err)
+		}
+		if !se.OK {
+			fail("step %s falló (exit %d): %s", s.Name, r.ExitCode, strings.ReplaceAll(run.Tail(r.Output, 15), "\n", "\n      "))
+		}
+		ev.Steps = append(ev.Steps, se)
+	}
+	after, err := gitx.Fingerprint(dir)
+	if err != nil {
+		fail("%v", err)
+	} else if after != ev.Fingerprint {
+		fail("la verificación modificó el árbol del proyecto (fingerprint %s → %s): agrega esos archivos a .gitignore o escríbelos en $WS_EVIDENCE_DIR", ev.Fingerprint, after)
+	}
+	return ev
+}
+
+func hashFiles(base, dir string) ([]FileRef, error) {
+	var out []FileRef
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !d.Type().IsRegular() {
+			return err
+		}
+		sum, n, err := hashFile(p)
+		if err != nil {
+			return err
+		}
+		r, _ := filepath.Rel(base, p)
+		out = append(out, FileRef{Path: filepath.ToSlash(r), SHA256: sum, Bytes: n})
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, err
+}
+
+func hashFile(p string) (string, int64, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	return hex.EncodeToString(h.Sum(nil)), n, err
+}
+
+func writeEvidence(dir string, ev *Evidence) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(ev, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, EvidenceFile), b, 0o644)
+}
+
+// Validate checks that stored evidence passed, matches the current code and was not tampered with.
+func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project) error {
+	evDir := ProjectEvidenceDir(in, p.Name)
+	raw, err := os.ReadFile(filepath.Join(evDir, EvidenceFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("sin evidencia: corre `ws verify %s`", in.ID)
+	}
+	if err != nil {
+		return err
+	}
+	var ev Evidence
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fmt.Errorf("evidence.json corrupto: %w", err)
+	}
+	if !ev.OK {
+		return fmt.Errorf("la última verificación falló: %s", strings.Join(ev.Problems, "; "))
+	}
+	if ev.Initiative != in.ID || ev.Project != p.Name {
+		return errors.New("evidence.json pertenece a otra iniciativa/proyecto")
+	}
+	cur, err := gitx.Fingerprint(m.Dir(p))
+	if err != nil {
+		return err
+	}
+	if cur != ev.Fingerprint {
+		return fmt.Errorf("evidencia obsoleta: el código cambió desde la verificación (%s ≠ %s); corre `ws verify %s`", ev.Fingerprint, cur, in.ID)
+	}
+	if len(ev.Steps) != len(p.Verify.Steps) {
+		return fmt.Errorf("la evidencia tiene %d steps y ws.yaml declara %d: vuelve a verificar", len(ev.Steps), len(p.Verify.Steps))
+	}
+	for i, s := range ev.Steps {
+		if s.Name != p.Verify.Steps[i].Name || s.Command != p.Verify.Steps[i].Run {
+			return fmt.Errorf("el step %q no coincide con ws.yaml: vuelve a verificar", s.Name)
+		}
+		if !s.OK {
+			return fmt.Errorf("step %s falló", s.Name)
+		}
+		for _, f := range s.Files {
+			sum, _, err := hashFile(filepath.Join(evDir, filepath.FromSlash(f.Path)))
+			if err != nil {
+				return fmt.Errorf("falta el archivo de evidencia %s", f.Path)
+			}
+			if sum != f.SHA256 {
+				return fmt.Errorf("el archivo de evidencia %s fue modificado después de la verificación", f.Path)
+			}
+		}
+	}
+	return nil
+}
+
+type server struct {
+	done chan error
+	stop func()
+}
+
+func startServer(line, dir string, env map[string]string, logPath string) (*server, error) {
+	logf, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
+	}
+	c := run.ShellCommand(context.Background(), line)
+	c.Dir = dir
+	c.Env = run.MergeEnv(env)
+	c.Stdout = logf
+	c.Stderr = logf
+	run.Detach(c)
+	if err := c.Start(); err != nil {
+		logf.Close()
+		return nil, err
+	}
+	s := &server{done: make(chan error, 1)}
+	go func() { s.done <- c.Wait(); logf.Close() }()
+	stopped := false
+	s.stop = func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		run.KillTree(c)
+		select {
+		case <-s.done:
+		case <-time.After(5 * time.Second):
+		}
+		// The shell may exit before its children (e.g. `go run` and the binary it built):
+		// wait until the whole process group is gone so the port is free, then force it.
+		deadline := time.Now().Add(5 * time.Second)
+		for run.GroupAlive(c) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if run.GroupAlive(c) {
+			run.ForceKillTree(c)
+			deadline = time.Now().Add(5 * time.Second)
+			for run.GroupAlive(c) && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		select {
+		case <-s.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return s, nil
+}
+
+func (s *server) waitReady(url string, timeout time.Duration) error {
+	// Local readiness probes must never go through a corporate/agent proxy.
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-s.done:
+			s.done <- err
+			return fmt.Errorf("el servidor terminó antes de estar listo (%v)", err)
+		default:
+		}
+		resp, err := client.Get(url)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode < 400 {
+				return nil
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("%s no respondió en %s", url, timeout)
+}

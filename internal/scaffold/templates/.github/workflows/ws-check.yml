@@ -1,0 +1,37 @@
+# Inner loop en CI: cualquier cambio al workspace (reglas, ws.yaml, iniciativas) debe
+# dejar las reglas probadas por sus fixtures y todos los proyectos en verde.
+name: ws check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  # Ajusta al módulo donde publicaste la herramienta ws.
+  WS_MODULE: github.com/voidlab/ws/cmd/ws@latest
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Instalar ws
+        run: go install "$WS_MODULE"
+      - name: Clonar proyectos
+        env:
+          # Token con lectura sobre los repos de los proyectos (secrets.WS_REPOS_TOKEN).
+          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "git@github.com:"; fi
+          ws sync
+      - name: Autotest de reglas
+        run: ws rule test
+      - name: Pirámide (rules + static)
+        run: ws check

@@ -1,0 +1,9 @@
+id: no-use-effect
+kind: forbid
+description: useEffect en código de producto es la fuente #1 de bugs de sincronización de agentes.
+include: ["src/**/*.{ts,tsx}"]
+exclude: ["src/framework/**"]
+pattern: '\buseEffect\s*\('
+message: |
+  useEffect está prohibido en código de producto. Usa los hooks de src/framework
+  (useSubscription, useQuery) o deriva el estado durante el render.

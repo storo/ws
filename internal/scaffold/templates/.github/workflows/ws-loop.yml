@@ -1,0 +1,68 @@
+# Outer loop: después de cada release de un proyecto (repository_dispatch "release"),
+# a diario o a mano: fuzzing → iniciativas → implementador → juez ciego → gate → PR con auto-merge.
+#
+# En cada repo de proyecto, al publicar un release, avisa a este workspace:
+#   - run: gh api repos/<owner>/<workspace>/dispatches -f event_type=release -f client_payload[project]=<name>
+#     env: { GH_TOKEN: ${{ secrets.WS_DISPATCH_TOKEN }} }
+name: ws loop
+
+on:
+  repository_dispatch:
+    types: [release]
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      auto_merge:
+        description: Activar auto-merge de los PRs que pasen el gate
+        type: boolean
+        default: true
+
+concurrency:
+  group: ws-loop
+  cancel-in-progress: false
+
+env:
+  WS_MODULE: github.com/voidlab/ws/cmd/ws@latest
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Instalar ws, Claude Code y Playwright
+        run: |
+          go install "$WS_MODULE"
+          npm install -g @anthropic-ai/claude-code
+          if [ -f verify/package.json ]; then (cd verify && npm install && npx playwright install --with-deps chromium); fi
+      - name: Configurar git
+        env:
+          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+        run: |
+          git config --global user.name "ws-bot"
+          git config --global user.email "ws-bot@users.noreply.github.com"
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "git@github.com:"
+      - name: Outer loop
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # Necesita permiso para push y PRs en los repos de los proyectos.
+          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+        run: |
+          flag=""
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
+          ws loop $flag
+      - name: Guardar iniciativas, evidencia y veredictos
+        if: always()
+        run: |
+          git add initiatives
+          git diff --cached --quiet || git commit -m "ws loop: iniciativas y evidencia (${{ github.run_id }})"
+          git push

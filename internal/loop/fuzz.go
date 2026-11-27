@@ -1,0 +1,146 @@
+// Package loop is the outer loop: fuzz after a release, turn failures into initiatives,
+// let an implementer agent fix them, a blind judge review them, and the gate ship them.
+package loop
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/voidlab/ws/internal/gitx"
+	"github.com/voidlab/ws/internal/initiative"
+	"github.com/voidlab/ws/internal/manifest"
+	"github.com/voidlab/ws/internal/run"
+)
+
+const defaultFuzzTimeout = 15 * time.Minute
+
+type FuzzFinding struct {
+	Project    string
+	Target     string
+	Command    string
+	ExitCode   int
+	Output     string
+	Key        string
+	Initiative *initiative.Initiative // nil when deduplicated
+	Duplicate  string                 // id of the open initiative already tracking it
+}
+
+var signalRe = regexp.MustCompile(`(?i)(panic:|fatal error|--- FAIL|FAIL:|Error:|AssertionError|Traceback|failing input|Falsifiable|counterexample)`)
+var noiseRe = regexp.MustCompile(`0x[0-9a-f]+|\d+(\.\d+)?(ms|s|µs|ns)\b|\b\d{2,}\b`)
+
+// dedupeKey identifies a failure independent of timings, addresses and counters.
+func dedupeKey(project, target, output string) string {
+	sig := ""
+	for _, line := range strings.Split(output, "\n") {
+		if signalRe.MatchString(line) {
+			sig = strings.TrimSpace(line)
+			break
+		}
+	}
+	if sig == "" {
+		sig = strings.TrimSpace(run.Tail(output, 1))
+	}
+	sig = noiseRe.ReplaceAllString(sig, "#")
+	h := sha256.Sum256([]byte(project + "\x00" + target + "\x00" + sig))
+	return hex.EncodeToString(h[:])[:16]
+}
+
+// Fuzz runs every fuzz target and opens one auto initiative per new failure.
+func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, error) {
+	names := m.TopoOrder(m.Names())
+	if len(only) > 0 {
+		names = m.TopoOrder(only)
+	}
+	existing, err := initiative.List(m)
+	if err != nil {
+		return nil, err
+	}
+	open := map[string]string{}
+	for _, in := range existing {
+		if in.DedupeKey != "" && in.Status != initiative.StatusShipped {
+			open[in.DedupeKey] = in.ID
+		}
+	}
+	var findings []FuzzFinding
+	ran := 0
+	for _, name := range names {
+		p, _ := m.Project(name)
+		if len(p.Fuzz) == 0 {
+			continue
+		}
+		dir := m.Dir(p)
+		if !gitx.IsRepo(dir) {
+			return findings, fmt.Errorf("%s no está clonado (ws sync)", name)
+		}
+		for _, f := range p.Fuzz {
+			ran++
+			fmt.Fprintf(out, "· fuzz %s/%s: %s\n", name, f.Name, f.Run)
+			r := run.Shell(f.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(f.Timeout, defaultFuzzTimeout), Env: map[string]string{"WS_PROJECT": name}})
+			if r.OK() {
+				fmt.Fprintf(out, "  ✓ sin fallas\n")
+				continue
+			}
+			fd := FuzzFinding{Project: name, Target: f.Name, Command: f.Run, ExitCode: r.ExitCode, Output: r.Output}
+			if r.TimedOut {
+				fd.Output += "\n(timeout: el fuzzer excedió " + run.ParseTimeout(f.Timeout, defaultFuzzTimeout).String() + ")"
+			}
+			fd.Key = dedupeKey(name, f.Name, fd.Output)
+			if id, ok := open[fd.Key]; ok {
+				fd.Duplicate = id
+				fmt.Fprintf(out, "  ✗ falla ya registrada en %s\n", id)
+				findings = append(findings, fd)
+				continue
+			}
+			in, err := initiative.New(m, initiative.NewOptions{
+				Title:       fmt.Sprintf("fuzz %s %s", name, f.Name),
+				Projects:    []string{name},
+				Requirement: fuzzRequirement(p, f, fd),
+				Source:      initiative.SourceFuzz,
+				Auto:        true,
+				DedupeKey:   fd.Key,
+			})
+			if err != nil {
+				return findings, err
+			}
+			open[fd.Key] = in.ID
+			fd.Initiative = in
+			fmt.Fprintf(out, "  ✗ falla → iniciativa %s\n", in.ID)
+			findings = append(findings, fd)
+		}
+	}
+	if ran == 0 {
+		fmt.Fprintln(out, "(ningún proyecto declara fuzz en ws.yaml)")
+	}
+	return findings, nil
+}
+
+func fuzzRequirement(p *manifest.Project, f manifest.Fuzz, fd FuzzFinding) string {
+	tail := run.Tail(fd.Output, 40)
+	return fmt.Sprintf(`# fuzz: %[1]s/%[2]s encontró una falla
+
+## Requerimiento (verbatim, generado por `+"`ws fuzz`"+`)
+
+El fuzzer `+"`%[2]s`"+` del proyecto `+"`%[1]s`"+` terminó con exit %[4]d. Corregir la causa raíz del defecto (no el fuzzer, no el test).
+
+Reproducción, desde `+"`%[3]s`"+`:
+
+    %[5]s
+
+Salida del fuzzer (final):
+
+`+"```"+`
+%[6]s
+`+"```"+`
+
+## Criterios de aceptación
+
+- [ ] AC1: `+"`%[5]s`"+` termina con exit 0 en `+"`%[3]s`"+`.
+- [ ] AC2: existe un test de regresión determinista que ejercita el input que fallaba, falla sin el fix y pasa con él.
+- [ ] AC3: `+"`ws check`"+` pasa para `+"`%[1]s`"+` y sus dependientes, sin desactivar reglas ni checks.
+`, p.Name, f.Name, p.Path, fd.ExitCode, f.Run, tail)
+}

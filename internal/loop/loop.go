@@ -1,0 +1,275 @@
+package loop
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/voidlab/ws/internal/check"
+	"github.com/voidlab/ws/internal/gate"
+	"github.com/voidlab/ws/internal/gitx"
+	"github.com/voidlab/ws/internal/initiative"
+	"github.com/voidlab/ws/internal/judge"
+	"github.com/voidlab/ws/internal/manifest"
+	"github.com/voidlab/ws/internal/run"
+	"github.com/voidlab/ws/internal/verify"
+	"github.com/voidlab/ws/internal/workspace"
+)
+
+// maxFixAttempts bounds implementer retries when deterministic checks still fail,
+// before spending a judge round.
+const maxFixAttempts = 3
+
+type Options struct {
+	NoSync     bool
+	NoFuzz     bool
+	AutoMerge  bool
+	DryRunShip bool
+	Only       []string // initiative ids; empty = every auto initiative open/in-progress
+}
+
+type Outcome struct {
+	ID     string
+	Status string
+	Detail string
+}
+
+// Run executes one pass of the outer loop.
+func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
+	if strings.TrimSpace(m.Agent.Implement) == "" || strings.TrimSpace(m.Agent.Judge) == "" {
+		return nil, errors.New("ws.yaml: agent.implement y agent.judge son obligatorios para `ws loop`")
+	}
+	if !o.NoFuzz {
+		// Fuzz the released state: projects go back to their base branch (clean) before syncing.
+		for _, name := range m.Names() {
+			p, _ := m.Project(name)
+			dir := m.Dir(p)
+			if len(p.Fuzz) == 0 || !gitx.IsRepo(dir) {
+				continue
+			}
+			if dirty, _ := gitx.Dirty(dir); dirty {
+				return nil, fmt.Errorf("%s tiene cambios locales: el fuzz post-release corre sobre la rama base limpia", name)
+			}
+			if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	if !o.NoSync {
+		if err := workspace.Sync(m, nil, out); err != nil {
+			return nil, err
+		}
+	}
+	if !o.NoFuzz {
+		if _, err := Fuzz(m, nil, out); err != nil {
+			return nil, err
+		}
+	}
+	all, err := initiative.List(m)
+	if err != nil {
+		return nil, err
+	}
+	want := map[string]bool{}
+	for _, id := range o.Only {
+		want[id] = true
+	}
+	var outcomes []Outcome
+	for _, in := range all {
+		if len(want) > 0 && !want[in.ID] {
+			continue
+		}
+		if len(want) == 0 && (!in.Auto || (in.Status != initiative.StatusOpen && in.Status != initiative.StatusInProgress)) {
+			continue
+		}
+		fmt.Fprintf(out, "\n=== %s: %s ===\n", in.ID, in.Title)
+		oc := process(m, in, o, out)
+		outcomes = append(outcomes, oc)
+		fmt.Fprintf(out, "→ %s: %s %s\n", oc.ID, oc.Status, oc.Detail)
+	}
+	if len(outcomes) == 0 {
+		fmt.Fprintln(out, "(no hay iniciativas automáticas pendientes)")
+	}
+	return outcomes, nil
+}
+
+func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.Writer) Outcome {
+	result := func(status, detail string) Outcome {
+		in.Status = status
+		_ = in.Save()
+		return Outcome{ID: in.ID, Status: status, Detail: detail}
+	}
+	if err := in.RequirementIsFilled(); err != nil {
+		return result(initiative.StatusNeedsHuman, err.Error())
+	}
+	if err := Start(m, in); err != nil {
+		return result(initiative.StatusNeedsHuman, err.Error())
+	}
+	timeout := run.ParseTimeout(m.Agent.Timeout, 45*time.Minute)
+	feedback, _ := judge.LastDefects(in)
+	for {
+		fixed := false
+		for attempt := 1; attempt <= maxFixAttempts; attempt++ {
+			prompt := implementerPrompt(m, in, feedback)
+			fmt.Fprintf(out, "· implementador (intento %d)\n", attempt)
+			r := run.Shell(m.Agent.Implement, run.Opts{Dir: m.Root, Stdin: strings.NewReader(prompt), Timeout: timeout, Tee: out,
+				Env: map[string]string{"WS_ROLE": "implementer", "WS_INITIATIVE": in.ID}})
+			if r.Err != nil || r.ExitCode != 0 {
+				return result(initiative.StatusNeedsHuman, fmt.Sprintf("el agente implementador falló: exit %d %v", r.ExitCode, r.Err))
+			}
+			if err := commitScope(m, in, attempt); err != nil {
+				return result(initiative.StatusNeedsHuman, err.Error())
+			}
+			problems := deterministic(m, in, out)
+			if problems == "" {
+				fixed = true
+				break
+			}
+			feedback = "Los checks deterministas siguen fallando. Arregla la causa raíz:\n\n" + problems
+		}
+		if !fixed {
+			return result(initiative.StatusNeedsHuman, fmt.Sprintf("checks/verify siguen fallando tras %d intentos", maxFixAttempts))
+		}
+		packet, round, err := judge.Packet(m, in)
+		if err != nil {
+			return result(initiative.StatusNeedsHuman, err.Error())
+		}
+		fmt.Fprintf(out, "· juez ciego ronda %d (contexto limpio)\n", round)
+		r := run.Shell(m.Agent.Judge, run.Opts{Dir: m.Root, Stdin: strings.NewReader(packet), Timeout: timeout,
+			Env: map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
+		output := r.Stdout
+		if r.Err != nil || r.ExitCode != 0 {
+			output += fmt.Sprintf("\n\nws: el comando del juez terminó con exit %d %v", r.ExitCode, r.Err)
+		}
+		v, err := judge.Record(m, in, output)
+		if err != nil {
+			return result(initiative.StatusNeedsHuman, err.Error())
+		}
+		fmt.Fprintf(out, "  VERDICT: %s (%s)\n", v.Verdict, rel(m.Root, v.File))
+		if v.Verdict == judge.PASS {
+			break
+		}
+		if in.Status == initiative.StatusNeedsHuman {
+			return Outcome{ID: in.ID, Status: in.Status, Detail: fmt.Sprintf("%d FAIL del juez: veredictos en %s", m.Agent.MaxJudgeRounds, rel(m.Root, in.VerdictsDir()))}
+		}
+		feedback, _ = judge.LastDefects(in)
+	}
+	// A PASS verdict against a dirty tree is impossible here: commitScope ran before the packet.
+	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip}, out); err != nil {
+		return result(initiative.StatusNeedsHuman, err.Error())
+	}
+	if o.DryRunShip {
+		return Outcome{ID: in.ID, Status: in.Status, Detail: "gate abierto (dry-run, sin PRs)"}
+	}
+	return Outcome{ID: in.ID, Status: initiative.StatusShipped, Detail: fmt.Sprintf("PRs: %v", in.PRs)}
+}
+
+func rel(root, p string) string {
+	r, err := filepath.Rel(root, p)
+	if err != nil {
+		return p
+	}
+	return filepath.ToSlash(r)
+}
+
+// Start checks out the initiative branch in every project it owns.
+func Start(m *manifest.Manifest, in *initiative.Initiative) error {
+	for _, name := range in.Projects {
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		if !gitx.IsRepo(dir) {
+			return fmt.Errorf("%s no está clonado (ws sync)", name)
+		}
+		cur, err := gitx.CurrentBranch(dir)
+		if err != nil {
+			return err
+		}
+		if cur == in.Branch {
+			continue
+		}
+		base, err := gitx.BaseRef(dir, p.Branch)
+		if err != nil {
+			return err
+		}
+		if err := gitx.CheckoutBranch(dir, in.Branch, base); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	if in.Status == initiative.StatusOpen {
+		in.Status = initiative.StatusInProgress
+		return in.Save()
+	}
+	return nil
+}
+
+func commitScope(m *manifest.Manifest, in *initiative.Initiative, attempt int) error {
+	for _, name := range in.Projects {
+		p, _ := m.Project(name)
+		if _, err := gitx.CommitAll(m.Dir(p), fmt.Sprintf("ws(%s): %s [intento %d]", in.ID, in.Title, attempt)); err != nil {
+			return fmt.Errorf("%s: commit: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// deterministic runs the cheap layers (rules, static, runtime verify) and returns a
+// failure description, or "" when everything passes.
+func deterministic(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) string {
+	scope := in.Scope(m)
+	rep := check.Run(m, check.Options{Projects: scope})
+	if !rep.OK {
+		return rep.Text()
+	}
+	evs, err := verify.Run(m, in, nil, out)
+	if err != nil {
+		return err.Error()
+	}
+	var b strings.Builder
+	for _, ev := range evs {
+		if !ev.OK {
+			fmt.Fprintf(&b, "verify %s:\n  - %s\n", ev.Project, strings.Join(ev.Problems, "\n  - "))
+		}
+	}
+	for _, name := range scope {
+		p, _ := m.Project(name)
+		if dirty, _ := gitx.Dirty(m.Dir(p)); dirty {
+			fmt.Fprintf(&b, "%s quedó con cambios sin commitear fuera del alcance de la iniciativa\n", name)
+		}
+	}
+	return b.String()
+}
+
+func implementerPrompt(m *manifest.Manifest, in *initiative.Initiative, feedback string) string {
+	var b strings.Builder
+	guide, err := os.ReadFile(filepath.Join(m.Root, ".claude", "agents", "implementer.md"))
+	if err == nil {
+		b.WriteString(stripFrontMatter(string(guide)))
+		b.WriteString("\n\n---\n\n")
+	}
+	fmt.Fprintf(&b, "Iniciativa: %s — %s\n", in.ID, in.Title)
+	fmt.Fprintf(&b, "Requerimiento verbatim: %s\n", rel(m.Root, in.RequirementPath()))
+	fmt.Fprintf(&b, "Proyectos (rama %s ya creada): %s\n", in.Branch, strings.Join(in.Projects, ", "))
+	if deps := m.Dependents(in.Projects); len(deps) > 0 {
+		fmt.Fprintf(&b, "Dependientes que no debes romper: %s\n", strings.Join(deps, ", "))
+	}
+	fmt.Fprintf(&b, "\nAntes de terminar deben pasar: `ws check --initiative %s` y `ws verify %s`.\n", in.ID, in.ID)
+	b.WriteString("No hagas commit ni push: ws commitea. No declares el trabajo como correcto: lo decide un juez independiente.\n")
+	if strings.TrimSpace(feedback) != "" {
+		b.WriteString("\nDefectos a corregir:\n\n")
+		b.WriteString(feedback)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func stripFrontMatter(s string) string {
+	if strings.HasPrefix(s, "---\n") {
+		if i := strings.Index(s[4:], "\n---"); i >= 0 {
+			return strings.TrimSpace(s[4+i+4:])
+		}
+	}
+	return s
+}

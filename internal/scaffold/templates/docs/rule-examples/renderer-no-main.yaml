@@ -1,0 +1,8 @@
+id: renderer-no-main
+kind: boundary
+description: El renderer no puede importar código del proceso main (congela la UI).
+include: ["src/renderer/**"]
+imports: ['^src/main(/|$)', '^electron/main$']
+message: |
+  El renderer no importa código de src/main. Expón lo que necesitas por IPC
+  (src/shared/ipc) y consúmelo desde el renderer.

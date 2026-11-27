@@ -1,0 +1,172 @@
+// Package run executes shell commands portably (sh on Unix, cmd on Windows).
+package run
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Result struct {
+	Command  string
+	Dir      string
+	ExitCode int
+	Output   string // combined stdout+stderr
+	Stdout   string
+	Duration time.Duration
+	TimedOut bool
+	Err      error // non-nil when the process could not run or timed out
+}
+
+func (r Result) OK() bool { return r.Err == nil && r.ExitCode == 0 }
+
+type Opts struct {
+	Dir     string
+	Env     map[string]string
+	Stdin   io.Reader
+	Timeout time.Duration
+	// Tee, if set, also receives combined output while the command runs.
+	Tee io.Writer
+}
+
+// ShellCommand builds the platform shell invocation for a command line.
+func ShellCommand(ctx context.Context, line string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		if sh := os.Getenv("WS_SHELL"); sh != "" {
+			return exec.CommandContext(ctx, sh, "-c", line)
+		}
+		return exec.CommandContext(ctx, "cmd", "/C", line)
+	}
+	sh := os.Getenv("WS_SHELL")
+	if sh == "" {
+		sh = "sh"
+	}
+	return exec.CommandContext(ctx, sh, "-c", line)
+}
+
+// Shell runs a command line through the platform shell.
+func Shell(line string, o Opts) Result {
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if o.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, o.Timeout)
+		defer cancel()
+	}
+	cmd := ShellCommand(ctx, line)
+	configure(cmd)
+	return execute(ctx, cmd, line, o)
+}
+
+// Exec runs a program with arguments, without a shell.
+func Exec(o Opts, name string, args ...string) Result {
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if o.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, o.Timeout)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	configure(cmd)
+	return execute(ctx, cmd, name+" "+strings.Join(args, " "), o)
+}
+
+func execute(ctx context.Context, cmd *exec.Cmd, line string, o Opts) Result {
+	cmd.Dir = o.Dir
+	cmd.Env = MergeEnv(o.Env)
+	cmd.Stdin = o.Stdin
+	// stdout and stderr are copied by two goroutines: every shared sink must be locked,
+	// otherwise bytes.Buffer.ReadFrom races with Write and silently drops output.
+	var combined, stdout bytes.Buffer
+	var mu sync.Mutex
+	var sink io.Writer = &combined
+	if o.Tee != nil {
+		sink = io.MultiWriter(&combined, o.Tee)
+	}
+	cmd.Stdout = &lockedWriter{mu: &mu, w: io.MultiWriter(sink, &stdout)}
+	cmd.Stderr = &lockedWriter{mu: &mu, w: sink}
+	cmd.WaitDelay = 5 * time.Second
+	start := time.Now()
+	err := cmd.Run()
+	mu.Lock()
+	res := Result{Command: line, Dir: o.Dir, Output: combined.String(), Stdout: stdout.String(), Duration: time.Since(start)}
+	mu.Unlock()
+	if ctx.Err() == context.DeadlineExceeded {
+		res.TimedOut = true
+		res.ExitCode = -1
+		res.Err = fmt.Errorf("timeout tras %s", o.Timeout)
+		return res
+	}
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		res.ExitCode = exitErr.ExitCode()
+	default:
+		res.ExitCode = -1
+		res.Err = err
+	}
+	return res
+}
+
+// lockedWriter serializes writes and hides io.ReaderFrom so copies go through Write.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// MergeEnv returns os.Environ() overridden by extra.
+func MergeEnv(extra map[string]string) []string {
+	env := os.Environ()
+	if len(extra) == 0 {
+		return env
+	}
+	idx := map[string]int{}
+	for i, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			idx[strings.ToUpper(k)] = i
+		}
+	}
+	for k, v := range extra {
+		if i, ok := idx[strings.ToUpper(k)]; ok {
+			env[i] = k + "=" + v
+		} else {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+// Tail returns the last n lines of s.
+func Tail(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) <= n {
+		return strings.Join(lines, "\n")
+	}
+	return fmt.Sprintf("… (%d líneas omitidas)\n%s", len(lines)-n, strings.Join(lines[len(lines)-n:], "\n"))
+}
+
+// ParseTimeout parses a duration with a fallback.
+func ParseTimeout(s string, def time.Duration) time.Duration {
+	if s == "" {
+		return def
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return def
+	}
+	return d
+}

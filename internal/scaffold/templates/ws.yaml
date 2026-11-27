@@ -1,0 +1,39 @@
+version: 1
+name: {{NAME}}
+base_branch: main
+
+# Agentes que usa `ws loop` (outer loop). Reciben el prompt por stdin y corren desde la raíz.
+agent:
+  implement: claude -p --permission-mode acceptEdits
+  # El juez corre con WS_ROLE=judge: los hooks le ocultan veredictos y evidencia previos.
+  judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"
+  max_judge_rounds: 3
+  timeout: 45m
+
+# Rutas extra (globs relativos a la raíz) que los agentes no pueden editar.
+protected: []
+
+# Cada proyecto mantiene su propio repo; `ws sync` lo clona en projects/<name>.
+# Agrega proyectos con `ws project add` o editando esta lista:
+#
+#  - name: api
+#    repo: git@github.com:voidlab/api.git
+#    stack: go
+#    depends_on: [contracts]
+#    checks:                      # capa static de la pirámide
+#      - name: vet
+#        run: go vet ./...
+#      - name: test
+#        run: go test ./...
+#    verify:                      # capa runtime: deja evidencia por iniciativa
+#      start: go run ./cmd/server
+#      ready_url: http://localhost:8080/healthz
+#      base_url: http://localhost:8080
+#      feature_map: features.yaml
+#      steps:
+#        - name: web
+#          run: node ../../verify/web.mjs
+#    fuzz:                        # outer loop post-release
+#      - name: parser
+#        run: go test ./internal/parser -run=^$ -fuzz=FuzzParse -fuzztime=60s
+projects: []

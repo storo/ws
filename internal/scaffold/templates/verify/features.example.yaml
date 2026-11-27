@@ -1,0 +1,17 @@
+# Copia este archivo a projects/<web>/features.yaml y declara verify.feature_map en ws.yaml.
+# Es el "mapa del sitio" desde el punto de vista del usuario: lo que el agente debe poder demostrar.
+features:
+  - id: home
+    description: La portada carga sin errores de consola
+    path: /
+    steps:
+      - expect_visible: "main"
+  - id: login
+    description: Un usuario inicia sesión y ve su panel
+    path: /login
+    steps:
+      - fill: { selector: "#email", value: "demo@example.com" }
+      - fill: { selector: "#password", value: "demo-password" }
+      - click: "button[type=submit]"
+      - expect_text: "Panel"
+      - screenshot: panel

@@ -1,0 +1,9 @@
+{
+  "name": "ws-verify",
+  "private": true,
+  "type": "module",
+  "description": "Drivers de verificación runtime usados por `ws verify`",
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}

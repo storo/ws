@@ -1,0 +1,13 @@
+---
+description: Lanza el juez ciego sobre una iniciativa (proceso nuevo, contexto limpio, sin tu resumen)
+argument-hint: <id de iniciativa>
+---
+
+Iniciativa: $ARGUMENTS
+
+No valides tú el trabajo. Tu opinión no cuenta.
+
+1. Asegúrate de que los cambios estén commiteados en la rama de la iniciativa (`ws status`). Si hay cambios sin commitear, pide permiso al usuario para commitearlos.
+2. Corre `ws judge run $ARGUMENTS` (puede tardar; usa un timeout largo). Esto arma el paquete ciego (requerimiento verbatim + diff + comandos), lanza un juez nuevo con `WS_ROLE=judge` y registra el veredicto.
+3. Reporta al usuario el veredicto y la evidencia del juez tal como quedaron en el archivo que indica el comando, sin agregar tu propia narrativa.
+4. Si es FAIL: corrige los DEFECTS y vuelve a correr `ws judge run` (juez nuevo, sin rondas previas). Tras el tercer FAIL, ws marca la iniciativa como needs-human: detente y entrega los tres veredictos al usuario.

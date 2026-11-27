@@ -1,0 +1,5 @@
+# Repos de los proyectos (cada uno tiene su propio git)
+/projects/
+# Estado local de ws: paquetes del juez, contadores de hooks, evidencia del juez
+/.ws/
+node_modules/

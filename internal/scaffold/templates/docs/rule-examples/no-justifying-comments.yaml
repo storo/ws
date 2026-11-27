@@ -1,0 +1,9 @@
+id: no-justifying-comments
+kind: forbid
+description: Los comentarios que justifican un atajo se vuelven el patrón que copia el siguiente agente.
+include: ["**/*.{go,ts,tsx,js,jsx,mjs,py}"]
+exclude: ["**/*_test.go", "**/*.test.{ts,tsx,js}"]
+pattern: '(//|#)\s*(HACK|XXX|FIXME|workaround|eslint-disable|nolint|@ts-ignore|@ts-expect-error|type:\s*ignore)'
+message: |
+  No justifiques ni silencies un atajo con un comentario. Arregla la causa raíz;
+  si de verdad hace falta una excepción, pídesela al humano para que la agregue en `exclude`.

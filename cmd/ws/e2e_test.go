@@ -1,0 +1,558 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/voidlab/ws/internal/initiative"
+	"github.com/voidlab/ws/internal/manifest"
+)
+
+// End-to-end test of the whole flow against real git repositories (local bare remotes)
+// with scripted agents standing in for Claude Code and gh.
+
+type env struct {
+	t      *testing.T
+	root   string // temp root
+	dir    string // workspace dir
+	remote string
+	bin    string
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := t.TempDir()
+	e := &env{t: t, root: root, dir: filepath.Join(root, "w"), remote: filepath.Join(root, "remotes"), bin: filepath.Join(root, "bin")}
+	for _, d := range []string{e.dir, e.remote, e.bin} {
+		must(t, os.MkdirAll(d, 0o755))
+	}
+	t.Setenv("GIT_AUTHOR_NAME", "t")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@t")
+	t.Setenv("GIT_COMMITTER_NAME", "t")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@t")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(root, "gitconfig"))
+	t.Setenv("WS_ROLE", "")
+	t.Setenv("PATH", e.bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// fake gh: records calls, returns a PR url
+	e.script("gh", `echo "gh $*" >> "`+filepath.Join(root, "gh.log")+`"
+case "$1 $2" in
+  "pr view") exit 1;;
+  "pr create") echo "https://example.test/$(basename "$PWD")/pull/1";;
+  "pr merge") exit 0;;
+esac`)
+	return e
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *env) script(name, body string) string {
+	p := filepath.Join(e.bin, name)
+	must(e.t, os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755))
+	return p
+}
+
+func (e *env) git(dir string, args ...string) string {
+	e.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		e.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// repo creates a source repo with files and a bare remote; returns the remote path.
+func (e *env) repo(name string, files map[string]string) string {
+	src := filepath.Join(e.root, "src", name)
+	must(e.t, os.MkdirAll(src, 0o755))
+	e.git(src, "init", "-q", "-b", "main")
+	for p, c := range files {
+		full := filepath.Join(src, p)
+		must(e.t, os.MkdirAll(filepath.Dir(full), 0o755))
+		must(e.t, os.WriteFile(full, []byte(c), 0o644))
+	}
+	e.git(src, "add", "-A")
+	e.git(src, "commit", "-qm", "init")
+	bare := filepath.Join(e.remote, name+".git")
+	e.git(e.root, "clone", "-q", "--bare", src, bare)
+	return bare
+}
+
+// ws runs the CLI in the workspace and returns exit code and combined output.
+func (e *env) ws(stdin string, args ...string) (int, string) {
+	e.t.Helper()
+	wd, _ := os.Getwd()
+	must(e.t, os.Chdir(e.dir))
+	defer os.Chdir(wd)
+	var out bytes.Buffer
+	code := runMain(args, strings.NewReader(stdin), &out, &out)
+	return code, out.String()
+}
+
+func (e *env) wsOK(args ...string) string {
+	e.t.Helper()
+	code, out := e.ws("", args...)
+	if code != 0 {
+		e.t.Fatalf("ws %v exit %d:\n%s", args, code, out)
+	}
+	return out
+}
+
+func (e *env) wsFail(args ...string) string {
+	e.t.Helper()
+	code, out := e.ws("", args...)
+	if code == 0 {
+		e.t.Fatalf("ws %v should fail:\n%s", args, out)
+	}
+	return out
+}
+
+func freePort(t *testing.T) int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	must(t, err)
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func contains(t *testing.T, out, want string) {
+	t.Helper()
+	if !strings.Contains(out, want) {
+		t.Fatalf("output missing %q:\n%s", want, out)
+	}
+}
+
+func (e *env) editManifest(old, new string) {
+	p := filepath.Join(e.dir, "ws.yaml")
+	raw, err := os.ReadFile(p)
+	must(e.t, err)
+	if !strings.Contains(string(raw), old) {
+		e.t.Fatalf("ws.yaml does not contain %q", old)
+	}
+	must(e.t, os.WriteFile(p, []byte(strings.Replace(string(raw), old, new, 1)), 0o644))
+}
+
+const libGo = `package lib
+
+func Name(id int) string {
+	if id == 1 {
+		return "ana"
+	}
+	return "unknown"
+}
+`
+
+const libTest = `package lib
+
+import "testing"
+
+func TestName(t *testing.T) {
+	if Name(1) != "ana" {
+		t.Fatal("bad")
+	}
+}
+`
+
+func TestEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"go.mod": "module example.com/lib\ngo 1.22\n", "lib.go": libGo, "lib_test.go": libTest})
+	port := freePort(t)
+	srv := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+)
+
+func main() {
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") })
+	http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hola") })
+	http.ListenAndServe("127.0.0.1:"+os.Getenv("PORT"), nil)
+}
+`)
+	apiRemote := e.repo("api", map[string]string{"go.mod": "module example.com/api\ngo 1.22\n", "main.go": srv, ".gitignore": "bin/\n"})
+
+	// --- init + projects + sync
+	out := e.wsOK("init", ".", "--name", "demo")
+	contains(t, out, "workspace \"demo\" listo")
+	for _, f := range []string{"ws.yaml", ".gitignore", "AGENTS.md", "CLAUDE.md", ".claude/settings.json", ".claude/agents/judge.md", ".claude/agents/implementer.md",
+		".claude/commands/correct.md", ".claude/commands/judge.md", ".github/workflows/ws-check.yml", ".github/workflows/ws-loop.yml", "verify/web.mjs", "rules/README.md", "docs/pyramid.md"} {
+		if _, err := os.Stat(filepath.Join(e.dir, f)); err != nil {
+			t.Errorf("init did not create %s", f)
+		}
+	}
+	var settings map[string]any
+	raw, _ := os.ReadFile(filepath.Join(e.dir, ".claude/settings.json"))
+	must(t, json.Unmarshal(raw, &settings))
+	out = e.wsOK("init", ".")
+	contains(t, out, "0 archivo(s) creados")
+
+	e.wsOK("project", "add", "lib", "--repo", libRemote, "--stack", "go", "--check", "vet=go vet ./...", "--check", "test=go test ./...")
+	e.wsOK("project", "add", "api", "--repo", apiRemote, "--depends-on", "lib", "--check", "build=go build -o bin/api .")
+	e.wsFail("project", "add", "api", "--repo", apiRemote)
+	e.wsFail("project", "add", "x", "--repo", "r", "--depends-on", "ghost")
+	contains(t, e.wsFail("check"), "no clonado")
+	e.wsOK("sync")
+	out = e.wsOK("graph")
+	contains(t, out, "lib\n    depende de: —\n    afecta a:   api")
+	contains(t, e.wsOK("affected"), "ningún proyecto con cambios")
+	contains(t, e.wsOK("check"), "RESULTADO: OK")
+	code, _ := e.ws("", "check", "--affected", "--project", "lib")
+	if code != 2 {
+		t.Fatalf("mutually exclusive flags must be a usage error, got %d", code)
+	}
+	e.wsFail("check", "--layer", "verify")
+	e.wsFail("sync", "ghost")
+
+	// --- rules: create, self-test, catch violation in changed project, dependents affected
+	e.wsOK("rule", "new", "no-panic", "--kind", "forbid", "--include", "**/*.go", "--exclude", "**/*_test.go", "--pattern", `\bpanic\(`, "--message", "devuelve un error")
+	contains(t, e.wsFail("rule", "test"), "faltan fixtures")
+	contains(t, e.wsFail("check"), "autotest de regla no-panic")
+	fx := filepath.Join(e.dir, "rules", "no-panic", "fixtures")
+	must(t, os.WriteFile(filepath.Join(fx, "bad", "a.go"), []byte("package a\nfunc F() { panic(1) }\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(fx, "good", "a.go"), []byte("package a\nfunc F() error { return nil }\n"), 0o644))
+	contains(t, e.wsOK("rule", "test"), "✓ no-panic")
+	lib := filepath.Join(e.dir, "projects", "lib")
+	must(t, os.WriteFile(filepath.Join(lib, "must.go"), []byte("package lib\n\nfunc Must() {\n\tpanic(\"x\")\n}\n"), 0o644))
+	out = e.wsOK("affected")
+	contains(t, out, "lib (cambiado, 1 archivo(s))")
+	contains(t, out, "api (dependiente)")
+	out = e.wsFail("check", "--affected")
+	contains(t, out, "lib/must.go:4:2 [no-panic]")
+	contains(t, out, "devuelve un error")
+	_, jsonOut := e.ws("", "check", "--affected", "--json")
+	var rep struct {
+		OK       bool
+		Projects []struct{ Name string }
+	}
+	must(t, json.Unmarshal([]byte(jsonOut), &rep))
+	if rep.OK || len(rep.Projects) != 2 {
+		t.Fatalf("json report: %+v", rep)
+	}
+
+	// --- hooks
+	hook := func(name, payload string) (int, string) {
+		return e.ws(payload, "hook", name)
+	}
+	if c, o := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Edit","cwd":%q,"tool_input":{"file_path":"ws.yaml"}}`, e.dir)); c != 2 || !strings.Contains(o, "protegido") {
+		t.Fatalf("editing ws.yaml must be blocked: %d %s", c, o)
+	}
+	if c, _ := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":"rules/no-panic.yaml"}}`, e.dir)); c != 2 {
+		t.Fatal("editing an existing rule must be blocked")
+	}
+	if c, _ := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Write","cwd":%q,"tool_input":{"file_path":"rules/new-one.yaml"}}`, e.dir)); c != 0 {
+		t.Fatal("creating a new rule must be allowed")
+	}
+	if c, _ := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Edit","cwd":%q,"tool_input":{"file_path":"%s/lib.go"}}`, e.dir, lib)); c != 0 {
+		t.Fatal("editing project code must be allowed")
+	}
+	if c, o := hook("post-edit", fmt.Sprintf(`{"tool_name":"Edit","cwd":%q,"tool_input":{"file_path":"%s/must.go"}}`, e.dir, lib)); c != 2 || !strings.Contains(o, "no-panic") {
+		t.Fatalf("post-edit must report the violation: %d %s", c, o)
+	}
+	if c, _ := hook("post-edit", fmt.Sprintf(`{"tool_name":"Edit","cwd":%q,"tool_input":{"file_path":"%s/lib.go"}}`, e.dir, lib)); c != 0 {
+		t.Fatal("post-edit on a clean file must pass")
+	}
+	for i := 1; i <= 3; i++ {
+		if c, o := hook("stop", fmt.Sprintf(`{"session_id":"s","cwd":%q}`, e.dir)); c != 2 || !strings.Contains(o, fmt.Sprintf("intento %d/3", i)) {
+			t.Fatalf("stop #%d must block: %d %s", i, c, o)
+		}
+	}
+	if c, o := hook("stop", fmt.Sprintf(`{"session_id":"s","cwd":%q}`, e.dir)); c != 0 || !strings.Contains(o, "revisión humana") {
+		t.Fatalf("stop after 3 blocks must release to a human: %d %s", c, o)
+	}
+	t.Setenv("WS_ROLE", "judge")
+	if c, _ := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Read","cwd":%q,"tool_input":{"file_path":"initiatives/x/verdicts/round-1.md"}}`, e.dir)); c != 2 {
+		t.Fatal("judge must not read verdicts")
+	}
+	if c, _ := hook("pre-tool", fmt.Sprintf(`{"tool_name":"Bash","cwd":%q,"tool_input":{"command":"cat initiatives/x/evidence/api/evidence.json"}}`, e.dir)); c != 2 {
+		t.Fatal("judge must not read evidence via bash")
+	}
+	if c, _ := hook("stop", fmt.Sprintf(`{"session_id":"j","cwd":%q}`, e.dir)); c != 0 {
+		t.Fatal("judge stop must not be blocked by checks")
+	}
+	t.Setenv("WS_ROLE", "")
+	must(t, os.Remove(filepath.Join(lib, "must.go")))
+	if c, _ := hook("stop", fmt.Sprintf(`{"session_id":"s","cwd":%q}`, e.dir)); c != 0 {
+		t.Fatal("stop with green checks must pass")
+	}
+
+	// --- initiative across projects, verify with evidence, blind judge, gate, ship
+	e.editManifest("      - name: build\n        run: go build -o bin/api .", fmt.Sprintf(`      - name: build
+        run: go build -o bin/api .
+    verify:
+      start: go run .
+      ready_url: http://127.0.0.1:%[1]d/healthz
+      base_url: http://127.0.0.1:%[1]d
+      env:
+        PORT: "%[1]d"
+      steps:
+        - name: hello
+          run: curl -s --noproxy '*' "$WS_BASE_URL/hello" > "$WS_EVIDENCE_DIR/hello.txt" && grep -q "hola ana" "$WS_EVIDENCE_DIR/hello.txt"`, port))
+	judgeLog := filepath.Join(e.root, "judge.log")
+	judgeScript := e.script("fake-judge", `packet=$(cat)
+printf '%s' "$packet" > "`+filepath.Join(e.root, "packet.md")+`"
+echo "role=$WS_ROLE" >> "`+judgeLog+`"
+if [ -f "`+filepath.Join(e.root, "judge-fail")+`" ]; then printf 'VERDICT: FAIL\nEVIDENCE: x\nDEFECTS:\n1. main.go:12 incorrecto\n'; exit 0; fi
+printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
+	e.editManifest(`judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"`, "judge: "+judgeScript)
+
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# Saludo\n\n## Requerimiento\nquiero que /hello responda \"hola ana\"\n\n## Criterios de aceptación\n- [ ] AC1: GET /hello devuelve \"hola ana\"\n"), 0o644))
+	e.wsFail("initiative", "new", "x", "--projects", "ghost")
+	out = e.wsOK("initiative", "new", "Saludo con ñandú", "--projects", "api", "--requirement-file", reqFile)
+	m, err := manifest.Load(e.dir)
+	must(t, err)
+	list, err := initiative.List(m)
+	must(t, err)
+	if len(list) != 1 {
+		t.Fatalf("initiatives: %d", len(list))
+	}
+	id := list[0].ID
+	if !strings.HasSuffix(id, "-saludo-con-nandu") {
+		t.Fatalf("slug: %s", id)
+	}
+	contains(t, e.wsOK("initiative", "show", id), "alcance (con dependientes): api")
+	e.wsOK("initiative", "start", id)
+	api := filepath.Join(e.dir, "projects", "api")
+	if br := e.git(api, "rev-parse", "--abbrev-ref", "HEAD"); br != "ws/"+id {
+		t.Fatalf("branch = %s", br)
+	}
+	if out := e.git(api, "for-each-ref", "--format=%(upstream)", "refs/heads/ws/"+id); out != "" {
+		t.Fatalf("initiative branch must not track the base branch, tracks %q", out)
+	}
+
+	contains(t, e.wsFail("judge", "packet", id), "no hay cambios")
+	contains(t, e.wsFail("verify", id), "step hello falló")
+	srcMain := filepath.Join(api, "main.go")
+	b, _ := os.ReadFile(srcMain)
+	must(t, os.WriteFile(srcMain, []byte(strings.Replace(string(b), `"hola")`, `"hola ana")`, 1)), 0o644))
+	contains(t, e.wsFail("judge", "packet", id), "sin commitear")
+	contains(t, e.wsOK("initiative", "commit", id), "api: commit")
+	out = e.wsFail("gate", id)
+	contains(t, out, "la última verificación falló")
+	contains(t, out, "sin veredicto")
+	contains(t, e.wsOK("verify", id), "✓ api")
+	evDir := filepath.Join(e.dir, "initiatives", id, "evidence", "api")
+	if got, _ := os.ReadFile(filepath.Join(evDir, "hello", "hello.txt")); string(got) != "hola ana" {
+		t.Fatalf("evidence content = %q", got)
+	}
+	// verify must not leave the server running
+	if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+		c.Close()
+		t.Fatal("verify left the server running")
+	}
+
+	// judge FAIL then PASS; packet contains requirement verbatim and diff, never verdicts or evidence
+	must(t, os.WriteFile(filepath.Join(e.root, "judge-fail"), nil, 0o644))
+	out = e.wsFail("judge", "run", id)
+	contains(t, out, "VERDICT: FAIL (ronda 1)")
+	packet, _ := os.ReadFile(filepath.Join(e.root, "packet.md"))
+	contains(t, string(packet), `quiero que /hello responda "hola ana"`)
+	contains(t, string(packet), `+	http.HandleFunc("/hello"`)
+	contains(t, string(packet), "The default verdict is FAIL.")
+	contains(t, string(packet), "go build -o bin/api .")
+	contains(t, string(packet), "ws verify "+id)
+	must(t, os.Remove(filepath.Join(e.root, "judge-fail")))
+	out = e.wsOK("judge", "run", id)
+	contains(t, out, "VERDICT: PASS (ronda 2)")
+	packet, _ = os.ReadFile(filepath.Join(e.root, "packet.md"))
+	for _, leak := range []string{"incorrecto", "round-1", "evidence.json", "hello.txt", "RESULTADO"} {
+		if strings.Contains(string(packet), leak) {
+			t.Fatalf("judge packet leaks %q", leak)
+		}
+	}
+	if roles, _ := os.ReadFile(judgeLog); strings.Count(string(roles), "role=judge") != 2 {
+		t.Fatalf("judge must run with WS_ROLE=judge: %s", roles)
+	}
+	contains(t, e.wsOK("gate", id), "gate abierto")
+	out = e.wsOK("ship", id, "--dry-run", "--auto-merge")
+	contains(t, out, "(dry-run) api: git push -u origin ws/"+id)
+
+	// tampering with evidence closes the gate; changing code invalidates evidence and the PASS
+	hello := filepath.Join(evDir, "hello", "hello.txt")
+	must(t, os.WriteFile(hello, []byte("hola ana!"), 0o644))
+	contains(t, e.wsFail("gate", id), "fue modificado después de la verificación")
+	e.wsOK("verify", id)
+	contains(t, e.wsOK("gate", id), "gate abierto")
+	must(t, os.WriteFile(filepath.Join(api, "extra.go"), []byte("package main\n"), 0o644))
+	out = e.wsFail("gate", id)
+	contains(t, out, "cambios sin commitear")
+	contains(t, out, "evidencia obsoleta")
+	contains(t, out, "requiere un juez nuevo")
+	must(t, os.Remove(filepath.Join(api, "extra.go")))
+	out = e.wsOK("ship", id, "--auto-merge")
+	contains(t, out, "https://example.test/api/pull/1")
+	ghLog, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
+	contains(t, string(ghLog), "pr create --base main --head ws/"+id)
+	contains(t, string(ghLog), "pr merge https://example.test/api/pull/1 --auto --squash --delete-branch")
+	if got := e.git(filepath.Join(e.remote, "api.git"), "branch", "--list", "ws/"+id); got == "" {
+		t.Fatal("branch was not pushed to the remote")
+	}
+	in, err := initiative.Load(m, id)
+	must(t, err)
+	if in.Status != initiative.StatusShipped || in.PRs["api"] == "" {
+		t.Fatalf("initiative after ship: %+v", in)
+	}
+
+	// --- three FAILs escalate to a human and stop further judging
+	must(t, os.WriteFile(reqFile, []byte("# Otro\n\n## Requerimiento\notro cambio\n\n## Criterios de aceptación\n- [ ] AC1: x\n"), 0o644))
+	e.wsOK("initiative", "new", "Otro", "--projects", "lib", "--requirement-file", reqFile)
+	list, _ = initiative.List(m)
+	var id2 string
+	for _, x := range list {
+		if x.ID != id {
+			id2 = x.ID
+		}
+	}
+	e.wsOK("initiative", "start", id2)
+	must(t, os.WriteFile(filepath.Join(lib, "extra.go"), []byte("package lib\n\nfunc Extra() int { return 1 }\n"), 0o644))
+	e.wsOK("initiative", "commit", id2)
+	must(t, os.WriteFile(filepath.Join(e.root, "judge-fail"), nil, 0o644))
+	for i := 1; i <= 3; i++ {
+		contains(t, e.wsFail("judge", "run", id2), fmt.Sprintf("VERDICT: FAIL (ronda %d)", i))
+	}
+	contains(t, e.wsFail("judge", "packet", id2), "se entrega a un humano")
+	in2, _ := initiative.Load(m, id2)
+	if in2.Status != initiative.StatusNeedsHuman {
+		t.Fatalf("status = %s", in2.Status)
+	}
+	contains(t, e.wsFail("gate", id2), "needs-human")
+}
+
+func TestOuterLoopFuzzToAutoMerge(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	e := newEnv(t)
+	buggy := strings.Replace(libGo, `return "unknown"`, "if id == 42 {\n\t\treturn \"\"\n\t}\n\treturn \"unknown\"", 1)
+	fuzz := libTest + `
+func FuzzName(f *testing.F) {
+	f.Add(1)
+	f.Add(42)
+	f.Fuzz(func(t *testing.T, id int) {
+		if Name(id) == "" {
+			t.Fatal("empty name")
+		}
+	})
+}
+`
+	libRemote := e.repo("lib", map[string]string{"go.mod": "module example.com/lib\ngo 1.22\n", "lib.go": buggy, "lib_test.go": fuzz})
+	e.wsOK("init", ".", "--name", "loop")
+	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "test=go test ./...")
+	e.editManifest("    checks:\n      - name: test\n        run: go test ./...", "    checks:\n      - name: test\n        run: go test ./...\n    fuzz:\n      - name: name\n        run: go test -run=^$ -fuzz=FuzzName -fuzztime=3s .")
+	e.wsOK("sync")
+	implLog := filepath.Join(e.root, "impl.log")
+	impl := e.script("fake-impl", `cat > "`+filepath.Join(e.root, "impl-prompt.md")+`"
+echo "role=$WS_ROLE ini=$WS_INITIATIVE" >> "`+implLog+`"
+cd projects/lib && python3 - <<'PY'
+p='lib.go'
+s=open(p).read().replace('\tif id == 42 {\n\t\treturn ""\n\t}\n', '')
+open(p,'w').write(s)
+PY`)
+	judge := e.script("fake-judge2", `cat >/dev/null; (cd projects/lib && go test ./... >/dev/null 2>&1) && printf 'VERDICT: PASS\nEVIDENCE: go test ok\nDEFECTS: none\n' || printf 'VERDICT: FAIL\nEVIDENCE: tests fail\nDEFECTS:\n1. lib.go\n'`)
+	e.editManifest("implement: claude -p --permission-mode acceptEdits", "implement: "+impl)
+	e.editManifest(`judge: claude -p --permission-mode acceptEdits --allowedTools "Bash,Read,Grep,Glob"`, "judge: "+judge)
+
+	out := e.wsFail("fuzz")
+	contains(t, out, "falla → iniciativa")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	if len(list) != 1 || !list[0].Auto || list[0].Source != initiative.SourceFuzz || list[0].DedupeKey == "" {
+		t.Fatalf("fuzz initiative: %+v", list)
+	}
+	req, _ := list[0].Requirement()
+	contains(t, req, "empty name")
+	contains(t, req, "go test -run=^$ -fuzz=FuzzName -fuzztime=3s .")
+	// running fuzz again must not duplicate the open initiative
+	contains(t, e.wsFail("fuzz"), "ya registrada en "+list[0].ID)
+	list, _ = initiative.List(m)
+	if len(list) != 1 {
+		t.Fatalf("duplicate initiative created: %d", len(list))
+	}
+	// drop the stored crasher so the loop's own fuzz pass starts from the release state
+	os.RemoveAll(filepath.Join(e.dir, "projects", "lib", "testdata"))
+
+	out = e.wsOK("loop", "--no-fuzz", "--auto-merge")
+	contains(t, out, "VERDICT: PASS")
+	contains(t, out, "shipped")
+	roles, _ := os.ReadFile(implLog)
+	contains(t, string(roles), "role=implementer ini="+list[0].ID)
+	prompt, _ := os.ReadFile(filepath.Join(e.root, "impl-prompt.md"))
+	contains(t, string(prompt), "Eres el implementador")
+	contains(t, string(prompt), list[0].RequirementPath()[len(e.dir)+1:])
+	ghLog, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
+	contains(t, string(ghLog), "pr merge")
+	in, _ := initiative.Load(m, list[0].ID)
+	if in.Status != initiative.StatusShipped {
+		t.Fatalf("status %s", in.Status)
+	}
+	lib := filepath.Join(e.dir, "projects", "lib")
+	if log := e.git(lib, "log", "--oneline", "-1"); !strings.Contains(log, "ws("+in.ID+")") {
+		t.Fatalf("loop did not commit the fix: %s", log)
+	}
+	if out := e.git(lib, "diff", "HEAD~1", "--", "lib.go"); !strings.Contains(out, `-		return ""`) {
+		t.Fatalf("fix not in commit:\n%s", out)
+	}
+}
+
+func TestUsageErrors(t *testing.T) {
+	var out bytes.Buffer
+	if code := runMain([]string{"help"}, nil, &out, &out); code != 0 || !strings.Contains(out.String(), "ws — workspace") {
+		t.Fatalf("help: %d", code)
+	}
+	dir := t.TempDir()
+	wd, _ := os.Getwd()
+	must(t, os.Chdir(dir))
+	defer os.Chdir(wd)
+	out.Reset()
+	if code := runMain([]string{"status"}, nil, &out, &out); code != 1 || !strings.Contains(out.String(), "no se encontró ws.yaml") {
+		t.Fatalf("outside workspace: %d %s", code, out.String())
+	}
+	out.Reset()
+	if code := runMain([]string{"hook", "stop"}, strings.NewReader(`{"cwd":"`+dir+`"}`), &out, &out); code != 0 {
+		t.Fatalf("hooks outside a workspace must allow: %d %s", code, out.String())
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "ws.yaml"), []byte("version: 9\n"), 0o644))
+	out.Reset()
+	if code := runMain([]string{"hook", "pre-tool"}, strings.NewReader(`{"cwd":"`+dir+`","tool_name":"Edit"}`), &out, &out); code != 2 {
+		t.Fatalf("a broken ws.yaml must block, not silently disable guards: %d %s", code, out.String())
+	}
+	out.Reset()
+	if code := runMain([]string{"init", dir + "/new"}, nil, &out, &out); code != 0 {
+		t.Fatalf("init: %s", out.String())
+	}
+	must(t, os.Chdir(dir+"/new"))
+	out.Reset()
+	if code := runMain([]string{"bogus"}, nil, &out, &out); code != 2 {
+		t.Fatalf("unknown command must be usage error: %d", code)
+	}
+	out.Reset()
+	if code := runMain([]string{"check", "--nope"}, nil, &out, &out); code != 2 {
+		t.Fatalf("unknown flag must be usage error: %d", code)
+	}
+	out.Reset()
+	if code := runMain([]string{"loop"}, nil, &out, &out); code != 0 || !strings.Contains(out.String(), "no hay iniciativas automáticas pendientes") {
+		t.Fatalf("loop with nothing to do: %d %s", code, out.String())
+	}
+}
