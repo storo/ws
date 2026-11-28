@@ -681,13 +681,15 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, signed bool, out io.Writer) error {
 	// The initiative record travels with the approval; the repositories, branches and the
 	// dependency graph come from this job's own committed ws.yaml, never from the approval.
-	dst := filepath.Join(initiative.Root(m), ap.Initiative)
 	if signed {
-		prev, _ := initiative.Load(m, ap.Initiative)
-		if err := copyRecord(filepath.Join(apDir, "initiative"), dst); err != nil {
-			return err
+		// Even a signed approval cannot create or rewrite a specification: the signature proves the
+		// record passed through ws, not that project code did not shape it. Only verdicts,
+		// evidence and a bounded status are taken, and only for an initiative already committed.
+		prev, perr := initiative.Load(m, ap.Initiative)
+		if perr != nil {
+			return fmt.Errorf("la iniciativa %s no está commiteada en el meta-repo: una aprobación no puede crearla (un humano la crea, o mergea el PR de propuesta): %w", ap.Initiative, perr)
 		}
-		if err := resetPublicationState(m, ap.Initiative, prev); err != nil {
+		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), prev); err != nil {
 			return err
 		}
 	}
