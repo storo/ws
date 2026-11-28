@@ -257,7 +257,7 @@ func main() {
 		os.WriteFile(filepath.Join(d, "body.txt"), b, 0o644)
 	}
 	if !strings.Contains(string(b), os.Args[2]) {
-		fmt.Printf("WS_REPRO_ENV: PROBE_SEED=7\n✗ got %q, want %q\n", b, os.Args[2])
+		fmt.Printf("WS_REPRO_ENV: PROBE_SEED=7\nWS_FINDING: probe mismatch\n✗ got %q, want %q\n", b, os.Args[2])
 		os.Exit(1)
 	}
 }
