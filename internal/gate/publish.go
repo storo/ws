@@ -615,12 +615,28 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 // checks, in dependency order). The project's own CI, required by branch protection, is the
 // deterministic gate for code this job never runs.
 func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) error {
-	// Nothing is written to the meta-repo before the artifact is authenticated.
-	if err := importRecords(m, dir, out); err != nil {
-		return err
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		return err
+	}
+	// Nothing is written to the meta-repo before the WHOLE artifact is authenticated: if any
+	// approval fails verification, the records that travel with it are not imported either.
+	authFailed := false
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), "_") {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(dir, e.Name(), "approval.json"))
+		if rerr != nil {
+			continue
+		}
+		if _, verr := verifyApproval(filepath.Join(dir, e.Name()), raw); verr != nil {
+			authFailed = true
+		}
+	}
+	if authFailed {
+		fmt.Fprintln(out, "• hay aprobaciones que no se pudieron autenticar: no se importan los registros de iniciativas del artefacto")
+	} else if err := importRecords(m, dir, out); err != nil {
 		return err
 	}
 	published := 0
@@ -698,6 +714,9 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 	if in.Status == initiative.StatusNeedsHuman || in.Status == initiative.StatusShipped {
 		return fmt.Errorf("la iniciativa está en %s en el meta-repo: un humano debe reabrirla antes de publicar", in.Status)
 	}
+	if err := in.SpecCommittedAt(m.Root, "HEAD"); err != nil {
+		return fmt.Errorf("la especificación de %s no está commiteada tal cual en el meta-repo: %w", in.ID, err)
+	}
 	cur, herr := in.RequirementHash()
 	if herr != nil {
 		return herr
@@ -708,7 +727,7 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 	if signed {
 		// Even a signed approval cannot rewrite a specification: only verdicts, evidence and a
 		// bounded status are taken.
-		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), in); err != nil {
+		if _, err := mergeRecordState(m, filepath.Join(apDir, "initiative"), in); err != nil {
 			return err
 		}
 		// The evaluate job may report needs-human (3 FAILs): that is a stop, not something to
@@ -764,10 +783,10 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 		}
 		// Changes to CI/automation definitions never travel through an unattended publish: with the
 		// write token they could widen their own permissions. A human reviews them.
-		if r := run.Git(run.Opts{Dir: repoDir}, "diff", "--name-only", "--no-renames", "refs/ws/base...refs/ws/approved"); !r.OK() {
+		if r := run.Git(run.Opts{Dir: repoDir}, "diff", "-z", "--name-only", "--no-renames", "refs/ws/base...refs/ws/approved"); !r.OK() {
 			return fmt.Errorf("%s: no se pudo leer el diff del SHA aprobado: %s", a.Name, strings.TrimSpace(r.Output))
 		} else {
-			for _, f := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
+			for _, f := range strings.Split(r.Stdout, "\x00") {
 				low := strings.ToLower(strings.TrimSpace(f))
 				if strings.HasPrefix(low, ".github/") || strings.HasPrefix(low, ".gitlab") || low == ".gitlab-ci.yml" {
 					return fmt.Errorf("%s: el SHA aprobado modifica %s; los cambios de CI/automatización no se publican sin revisión humana (hazlo con ws ship local)", a.Name, f)
@@ -930,10 +949,19 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 			}
 			continue
 		}
-		if err := mergeRecordState(m, recDir, prev); err != nil {
+		applied, err := mergeRecordState(m, recDir, prev)
+		if err != nil {
 			return fmt.Errorf("%s: %w", e.Name(), err)
 		}
-		imported = append(imported, filepath.ToSlash(filepath.Join("initiatives", e.Name())))
+		if !applied {
+			continue
+		}
+		// only what the merge may have written: never requirement.md or anything else
+		for _, f := range []string{"initiative.yaml", "verdicts", "evidence"} {
+			if _, serr := os.Stat(filepath.Join(prev.Dir, f)); serr == nil {
+				imported = append(imported, filepath.ToSlash(filepath.Join("initiatives", e.Name(), f)))
+			}
+		}
 	}
 	if len(imported) == 0 {
 		return nil
@@ -1004,23 +1032,27 @@ var artifactStatuses = map[string]bool{
 // produces for an initiative already committed in the meta-repo: its verdicts, its evidence and
 // a status inside artifactStatuses. The specification (requirement, accept, projects, source,
 // auto, dedupe key...) and the publication state stay exactly as committed.
-func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Initiative) error {
+func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Initiative) (bool, error) {
 	// Nothing at all is taken for an initiative a human decided on (needs-human) or that already
 	// shipped, nor for a record whose specification is not the committed one.
 	if prev.Status == initiative.StatusShipped || prev.Status == initiative.StatusNeedsHuman {
-		return nil
+		return false, nil
+	}
+	if err := prev.SpecCommittedAt(m.Root, "HEAD"); err != nil {
+		fmt.Fprintf(os.Stderr, "! %s: la especificación local no está commiteada, se ignora el registro del artefacto: %v\n", prev.ID, err)
+		return false, nil
 	}
 	art, err := initiative.LoadAt(m, recDir, prev.ID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto es ilegible, se ignora: %v\n", prev.ID, err)
-		return nil
+		return false, nil
 	}
 	if ah, e1 := art.RequirementHash(); e1 != nil {
 		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto no tiene requerimiento legible, se ignora: %v\n", prev.ID, e1)
-		return nil
+		return false, nil
 	} else if ph, e2 := prev.RequirementHash(); e2 != nil || ah != ph {
 		fmt.Fprintf(os.Stderr, "! %s: la especificación del artefacto no es la commiteada, se ignora su registro\n", prev.ID)
-		return nil
+		return false, nil
 	}
 	for _, sub := range []string{"verdicts", "evidence"} {
 		from := filepath.Join(recDir, sub)
@@ -1028,14 +1060,14 @@ func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Init
 			continue
 		}
 		if err := copyTree(from, filepath.Join(prev.Dir, sub)); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if artifactStatuses[art.Status] && art.Status != prev.Status {
 		prev.Status = art.Status
-		return prev.Save()
+		return true, prev.Save()
 	}
-	return nil
+	return true, nil
 }
 
 // proposeInitiative turns an initiative that exists only in the artifact (a fuzz finding) into

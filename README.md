@@ -188,3 +188,9 @@ go test -race ./...
 - La importación de `_initiatives` commitea solo las rutas importadas, no otros cambios locales de `initiatives/`.
 - Un PR registrado solo se reutiliza si está abierto, apunta a la base registrada y su `headRefOid` es el SHA aprobado.
 - El filtro de entorno ahora descarta cualquier nombre que contenga `KEY`, `PASS`, `AUTH`, `JWT`, `COOKIE` o `PAT` seguido de `_`/dígito/fin.
+
+### Ciclo 8, ronda 3
+
+- La guarda de cambios de CI lee el diff con `-z`: rutas no ASCII (`.github/workflows/é.yml`) ya no esquivan el rechazo.
+- `publish` exige que la especificación esté commiteada tal cual (`SpecCommittedAt(HEAD)`); un registro del artefacto no se aplica sobre una spec local sin commitear, y la importación solo commitea `initiative.yaml`, `verdicts/` y `evidence/` de lo que realmente importó.
+- Si alguna aprobación del artefacto falla la autenticación, no se importa ningún registro de `_initiatives`.

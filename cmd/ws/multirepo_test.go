@@ -418,6 +418,35 @@ case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pul
 	contains(t, e.wsFail("publish", exp), "CI/automatización")
 }
 
+// git quotes non-ASCII paths unless -z is used: the CI guard must not be bypassed by them.
+func TestPublishRefusesCIChangesWithNonASCIIPath(t *testing.T) {
+	t.Setenv("WS_ALLOW_UNSIGNED", "1")
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.script("gh", `echo "gh $*" >> "`+filepath.Join(e.root, "gh.log")+`"
+case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pull/1;; esac`)
+	e.wsOK("init", ".", "--name", "ci")
+	e.wsOK("project", "add", "lib", "--repo", libRemote)
+	e.setLine("judge:", "judge: "+e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`))
+	e.commitMeta("config")
+	e.wsOK("sync")
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\ncambia el workflow\n\n## Criterios de aceptación\n- [ ] AC1: existe el workflow\n"), 0o644))
+	e.wsOK("initiative", "new", "X", "--projects", "lib", "--requirement-file", reqFile, "--accept", "lib=test -f .github/workflows/é.yml")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	must(t, os.MkdirAll(filepath.Join(lib, ".github", "workflows"), 0o755))
+	must(t, os.WriteFile(filepath.Join(lib, ".github", "workflows", "é.yml"), []byte("on: push\n"), 0o644))
+	e.wsOK("initiative", "commit", id)
+	e.wsOK("judge", "run", id)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	contains(t, e.wsFail("publish", exp), "CI/automatización")
+}
+
 // Renaming a file OUT of .github/ is a CI change too (rename detection must not hide it).
 func TestPublishRefusesCIRenames(t *testing.T) {
 	t.Setenv("WS_ALLOW_UNSIGNED", "1")
@@ -1221,6 +1250,7 @@ func humanDecisionWins(t *testing.T, signed bool) {
 		t.Fatal("test setup: nothing to change")
 	}
 	must(t, os.WriteFile(yamlPath, []byte(changed), 0o644))
+	e.commitMeta("a human changed the acceptance commands")
 	contains(t, e.wsFail("publish", exp), "cambió desde que se evaluó")
 
 	// 3. neither verdicts nor evidence from the artifact are written over a decided initiative
@@ -1293,5 +1323,34 @@ func TestSignedNeedsHumanFromEvaluateIsNotPublished(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "initiative.yaml"))
 	if strings.Contains(string(after), "status: shipped") || strings.Contains(ghLog(e), "pr create") {
 		t.Fatalf("a needs-human evaluation was published:\n%s\n%s", after, ghLog(e))
+	}
+}
+
+// An uncommitted edit to a spec is never committed by publish, and an artifact with one bad
+// approval imports none of its records.
+func TestPublishDoesNotCommitLocalSpecEditsNorImportOnAuthFailure(t *testing.T) {
+	const key = "k-wip"
+	t.Setenv("WS_APPROVAL_KEY", key)
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	head := e.git(e.dir, "rev-parse", "HEAD")
+	reqPath := filepath.Join(e.dir, "initiatives", id, "requirement.md")
+	orig, _ := os.ReadFile(reqPath)
+	must(t, os.WriteFile(reqPath, append(orig, []byte("\nwip edit\n")...), 0o644))
+	_, _ = e.ws("", "publish", exp)
+	if e.git(e.dir, "rev-parse", "HEAD") != head {
+		t.Fatalf("publish committed an uncommitted spec edit:\n%s", e.git(e.dir, "log", "--stat", "-3"))
+	}
+	// tampered approval.json: nothing is imported from the artifact
+	must(t, os.WriteFile(reqPath, orig, 0o644))
+	ap := filepath.Join(exp, id, "approval.json")
+	b, _ := os.ReadFile(ap)
+	must(t, os.WriteFile(ap, []byte(strings.Replace(string(b), id, id+"x", 1)), 0o644))
+	_, out := e.ws("", "publish", exp)
+	contains(t, out, "no se pudieron autenticar")
+	if e.git(e.dir, "rev-parse", "HEAD") != head {
+		t.Fatal("an artifact with a failed approval left a commit in the meta-repo")
 	}
 }
