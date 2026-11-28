@@ -286,7 +286,12 @@ func Load(m *manifest.Manifest, id string) (*Initiative, error) {
 	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
 		return nil, fmt.Errorf("id de iniciativa inválido: %q", id)
 	}
-	dir := filepath.Join(Root(m), id)
+	return LoadAt(m, filepath.Join(Root(m), id), id)
+}
+
+// LoadAt reads and validates the initiative record stored in dir (which need not be under the
+// meta-repo's initiatives directory, e.g. a record that travels in an artifact).
+func LoadAt(m *manifest.Manifest, dir, id string) (*Initiative, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, MetaFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("no existe la iniciativa %q (ver `ws initiative list`)", id)

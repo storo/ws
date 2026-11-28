@@ -70,15 +70,6 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 	if len(only) > 0 {
 		names = m.TopoOrder(only)
 	}
-	var withFuzz []string
-	for _, n := range names {
-		if p, _ := m.Project(n); len(p.Fuzz) > 0 {
-			withFuzz = append(withFuzz, n)
-		}
-	}
-	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, withFuzz), out); err != nil {
-		return nil, err
-	}
 	existing, err := initiative.List(m)
 	if err != nil {
 		return nil, err
@@ -101,6 +92,11 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 	for _, name := range names {
 		p, _ := m.Project(name)
 		if len(p.Fuzz) == 0 {
+			continue
+		}
+		// Setup per project: one broken project must not starve the other fuzzers.
+		if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, []string{name}), out); err != nil {
+			broken = append(broken, fmt.Errorf("%s: setup: %w", name, err))
 			continue
 		}
 		dir := m.Dir(p)

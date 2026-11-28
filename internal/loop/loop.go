@@ -46,8 +46,11 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 	if strings.TrimSpace(m.Agent.Implement) == "" || strings.TrimSpace(m.Agent.Judge) == "" {
 		return nil, errors.New("ws.yaml: agent.implement y agent.judge son obligatorios para `ws loop`")
 	}
+	var fuzzNames []string
 	if !o.NoFuzz {
 		// Fuzz the released state: projects go back to their base branch (clean) before syncing.
+		// A project that cannot be put there (local changes, failed checkout) is skipped with a
+		// warning: it must not stop the other fuzzers or the initiatives.
 		for _, name := range m.Names() {
 			p, _ := m.Project(name)
 			dir := m.Dir(p)
@@ -55,13 +58,17 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 				continue
 			}
 			if dirty, err := gitx.Dirty(dir); err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
+				fmt.Fprintf(out, "! %s: se omite su fuzz, no se pudo leer el estado git: %v\n", name, err)
+				continue
 			} else if dirty {
-				return nil, fmt.Errorf("%s tiene cambios locales: el fuzz post-release corre sobre la rama base limpia", name)
+				fmt.Fprintf(out, "! %s: se omite su fuzz, tiene cambios locales (el fuzz post-release corre sobre la rama base limpia)\n", name)
+				continue
 			}
 			if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
+				fmt.Fprintf(out, "! %s: se omite su fuzz: %v\n", name, err)
+				continue
 			}
+			fuzzNames = append(fuzzNames, name)
 		}
 	}
 	if !o.NoSync {
@@ -72,9 +79,9 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 		}
 	}
 	var fuzzErr error
-	if !o.NoFuzz {
+	if !o.NoFuzz && len(fuzzNames) > 0 {
 		// A broken fuzzer must not starve the initiatives already waiting: report it at the end.
-		if _, err := Fuzz(m, nil, out); err != nil {
+		if _, err := Fuzz(m, fuzzNames, out); err != nil {
 			fuzzErr = err
 			fmt.Fprintf(out, "! fuzz con errores (el loop continúa): %v\n", err)
 		}
@@ -98,11 +105,10 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 		// Only ws fuzz (this process) or a human who pushed the spec to the meta-repo upstream
 		// decides what the loop implements and merges unattended: an initiative created and
 		// committed locally (e.g. by an agent) is not enough.
-		if in.Source != initiative.SourceFuzz {
-			if err := in.SpecCommittedAt(m.Root, "@{u}"); err != nil {
-				fmt.Fprintf(out, "• %s: se omite, la especificación no está en el upstream del meta-repo (un humano debe pushearla): %v\n", in.ID, err)
-				continue
-			}
+		// Fuzz findings included: a finding is only a proposal until a human merges it.
+		if err := in.SpecCommittedAt(m.Root, "@{u}"); err != nil {
+			fmt.Fprintf(out, "• %s: se omite, la especificación no está en el upstream del meta-repo (un humano debe pushearla o mergear su PR): %v\n", in.ID, err)
+			continue
 		}
 		fmt.Fprintf(out, "\n=== %s: %s ===\n", in.ID, in.Title)
 		oc := process(m, in, o, out)
@@ -272,6 +278,10 @@ func commitScope(m *manifest.Manifest, in *initiative.Initiative, attempt int) e
 // failure description, or "" when everything passes.
 func deterministic(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) string {
 	scope := in.Scope(m)
+	// The implementer may have changed a lockfile: reinstall before checking against it.
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, scope), out); err != nil {
+		return "setup falla tras los cambios del implementador: " + err.Error()
+	}
 	rep := check.Run(m, check.Options{Projects: scope, Accept: in.Accept})
 	if !rep.OK {
 		return rep.Text()

@@ -160,6 +160,18 @@ func (e *env) commitMeta(msg string) {
 	_, _ = exec.Command("git", "-C", e.dir, "commit", "-qm", msg).CombinedOutput() // "nothing to commit" is fine
 }
 
+// pushSpecs simulates a human merging the proposed initiatives into the meta-repo: commits the
+// workspace and pushes it to an origin, so the loop sees the specs upstream.
+func (e *env) pushSpecs(msg string) {
+	e.commitMeta(msg)
+	origin := filepath.Join(e.remote, "meta-specs.git")
+	if _, err := os.Stat(origin); err != nil {
+		e.git(e.root, "init", "-q", "--bare", origin)
+		e.git(e.dir, "remote", "add", "origin", origin)
+	}
+	e.git(e.dir, "push", "-q", "-u", "origin", "HEAD")
+}
+
 func (e *env) editManifest(old, new string) {
 	p := filepath.Join(e.dir, "ws.yaml")
 	raw, err := os.ReadFile(p)
@@ -808,6 +820,9 @@ PY`)
 	// drop the stored crasher so the loop's own fuzz pass starts from the release state
 	os.RemoveAll(filepath.Join(e.dir, "projects", "lib", "testdata"))
 
+	// a fuzz finding is only a proposal until a human merges it: before that the loop skips it
+	contains(t, e.wsOK("loop", "--no-fuzz", "--auto-merge"), "se omite, la especificación no está en el upstream")
+	e.pushSpecs("merge " + list[0].ID)
 	out = e.wsOK("loop", "--no-fuzz", "--auto-merge")
 	contains(t, out, "VERDICT: PASS")
 	contains(t, out, "shipped")
@@ -862,7 +877,9 @@ func TestOuterLoopRequiresReproToPass(t *testing.T) {
 	e.setLine("implement:", "implement: "+impl)
 	e.setLine("judge:", "judge: "+judge)
 	e.commitMeta("config")
-	code, out := e.ws("", "loop", "--auto-merge")
+	e.wsFail("fuzz") // the finding is created, but stays a proposal until a human merges it
+	e.pushSpecs("merge finding")
+	code, out := e.ws("", "loop", "--auto-merge", "--no-fuzz")
 	if code == 0 {
 		t.Fatalf("loop must fail when the reproduction still fails:\n%s", out)
 	}

@@ -249,6 +249,16 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	for _, t := range targets {
 		if in.Merge[t.Name] == MergeMerged && in.SHAs[t.Name] == t.SHA {
 			prevMerged[t.Name] = true
+			continue
+		}
+		// GitHub is the source of truth: a PR we recorded may have merged since (or while the
+		// previous attempt died). MERGED with the approved SHA into the recorded base counts.
+		if url := in.PRs[t.Name]; url != "" {
+			if r := gh(t, "pr", "view", url, "--json", "state,headRefOid,baseRefName", "--jq", `.state + " " + .headRefOid + " " + .baseRefName`); r.OK() {
+				if f := strings.Fields(r.Stdout); len(f) == 3 && f[0] == "MERGED" && f[1] == t.SHA && f[2] == t.Base {
+					prevMerged[t.Name] = true
+				}
+			}
 		}
 	}
 	for _, t := range targets {
@@ -927,14 +937,17 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 			fmt.Fprintf(out, "• registro ignorado en la aprobación: %q\n", e.Name())
 			continue
 		}
-		// Publication state (PR URLs, SHAs, merge states, evidence, shipped status) is written only by
-		// this job. Whatever the artifact says about it is discarded: the record comes from code that
-		// ran agents, and --continue acts on these fields with the write token.
-		prev, _ := initiative.Load(m, e.Name())
-		if err := copyRecord(filepath.Join(src, e.Name()), filepath.Join(initiative.Root(m), e.Name())); err != nil {
-			return fmt.Errorf("%s: %w", e.Name(), err)
+		recDir := filepath.Join(src, e.Name())
+		prev, perr := initiative.Load(m, e.Name())
+		if perr != nil {
+			// The artifact never creates an initiative: a new one is only PROPOSED, as a pull
+			// request to the meta-repo that a human reviews and merges.
+			if err := proposeInitiative(m, recDir, e.Name(), out); err != nil {
+				fmt.Fprintf(out, "• %s: propuesta no publicada: %v\n", e.Name(), err)
+			}
+			continue
 		}
-		if err := resetPublicationState(m, e.Name(), prev); err != nil {
+		if err := mergeRecordState(m, recDir, prev); err != nil {
 			return fmt.Errorf("%s: %w", e.Name(), err)
 		}
 	}
@@ -1017,4 +1030,126 @@ func resetPublicationState(m *manifest.Manifest, id string, prev *initiative.Ini
 		in.Status = prev.Status
 	}
 	return in.Save()
+}
+
+// artifactStatuses are the states the evaluate job may report for an initiative that already
+// exists. Never "shipped" (only the publish job decides that) and never an exit from
+// needs-human (only a human reopens).
+var artifactStatuses = map[string]bool{
+	initiative.StatusInProgress: true, initiative.StatusVerified: true,
+	initiative.StatusApproved: true, initiative.StatusNeedsHuman: true,
+}
+
+// mergeRecordState takes from an artifact record ONLY what the evaluate job legitimately
+// produces for an initiative already committed in the meta-repo: its verdicts, its evidence and
+// a status inside artifactStatuses. The specification (requirement, accept, projects, source,
+// auto, dedupe key...) and the publication state stay exactly as committed.
+func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Initiative) error {
+	for _, sub := range []string{"verdicts", "evidence"} {
+		from := filepath.Join(recDir, sub)
+		if st, err := os.Stat(from); err != nil || !st.IsDir() {
+			continue
+		}
+		if err := copyTree(from, filepath.Join(prev.Dir, sub)); err != nil {
+			return err
+		}
+	}
+	art, err := initiative.LoadAt(m, recDir, prev.ID)
+	if err != nil {
+		return nil // an unreadable record carries no state worth taking
+	}
+	if prev.Status == initiative.StatusShipped || prev.Status == initiative.StatusNeedsHuman {
+		return nil
+	}
+	if artifactStatuses[art.Status] && art.Status != prev.Status {
+		prev.Status = art.Status
+		return prev.Save()
+	}
+	return nil
+}
+
+// proposeInitiative turns an initiative that exists only in the artifact (a fuzz finding) into
+// a pull request against the meta-repo, with the specification sanitized: nothing is committed
+// to the base branch, and the loop will only run it after a human merges that PR.
+func proposeInitiative(m *manifest.Manifest, recDir, id string, out io.Writer) error {
+	art, err := initiative.LoadAt(m, recDir, id)
+	if err != nil {
+		return fmt.Errorf("registro inválido: %w", err)
+	}
+	if art.Source != initiative.SourceFuzz {
+		return fmt.Errorf("solo se proponen hallazgos del fuzzer desde un artefacto (source=%q)", art.Source)
+	}
+	req, err := os.ReadFile(filepath.Join(recDir, "requirement.md"))
+	if err != nil {
+		return fmt.Errorf("sin requirement.md: %w", err)
+	}
+	if list, err := initiative.List(m); err == nil && art.DedupeKey != "" {
+		for _, in := range list {
+			if in.DedupeKey == art.DedupeKey && in.Status != initiative.StatusShipped {
+				return fmt.Errorf("ya existe %s para el mismo hallazgo", in.ID)
+			}
+		}
+	}
+	if r := run.Git(run.Opts{Dir: m.Root}, "remote", "get-url", "origin"); !r.OK() {
+		return fmt.Errorf("el meta-repo no tiene origin: no hay dónde abrir el PR de revisión")
+	}
+	key := art.DedupeKey
+	if key == "" {
+		key = id
+	}
+	sum := sha256.Sum256([]byte(key))
+	branch := "ws/finding-" + hex.EncodeToString(sum[:6])
+	baseBranch := strings.TrimSpace(run.Git(run.Opts{Dir: m.Root}, "rev-parse", "--abbrev-ref", "HEAD").Stdout)
+	ghm := func(args ...string) run.Result {
+		return run.Exec(run.Opts{Dir: m.Root, Timeout: 2 * time.Minute, EnvFilter: run.GHEnviron}, "gh", args...)
+	}
+	if r := ghm("pr", "view", branch, "--json", "state", "--jq", ".state"); r.OK() && strings.TrimSpace(r.Stdout) == "OPEN" {
+		return fmt.Errorf("ya hay un PR abierto para este hallazgo (%s)", branch)
+	}
+	tmp, err := os.MkdirTemp("", "ws-propose-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	wt := filepath.Join(tmp, "wt")
+	if r := run.Git(run.Opts{Dir: m.Root}, "worktree", "add", "-q", "--detach", wt, "HEAD"); !r.OK() {
+		return fmt.Errorf("git worktree: %s", strings.TrimSpace(r.Output))
+	}
+	defer func() {
+		run.Git(run.Opts{Dir: m.Root}, "worktree", "remove", "--force", wt)
+		run.Git(run.Opts{Dir: m.Root}, "worktree", "prune")
+	}()
+	// Sanitized: only the fields a finding needs; no publication state, always open.
+	clean := &initiative.Initiative{ID: art.ID, Title: art.Title, Projects: art.Projects, Branch: "ws/" + art.ID,
+		Status: initiative.StatusOpen, Source: initiative.SourceFuzz, Auto: art.Auto, DedupeKey: art.DedupeKey,
+		Accept: art.Accept, RequirementSHA: art.RequirementSHA, Created: art.Created}
+	dst := filepath.Join(wt, "initiatives", id)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	clean.Dir = dst
+	if err := clean.Save(); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dst, "requirement.md"), req, 0o644); err != nil {
+		return err
+	}
+	gw := func(args ...string) run.Result { return run.Git(run.Opts{Dir: wt}, args...) }
+	if r := gw("add", "--", "initiatives/"+id); !r.OK() {
+		return fmt.Errorf("git add: %s", strings.TrimSpace(r.Output))
+	}
+	if r := gw("-c", "user.name=ws-bot", "-c", "user.email=ws-bot@users.noreply.github.com", "commit", "-q", "-m", "ws: propuesta de iniciativa "+id); !r.OK() {
+		return fmt.Errorf("git commit: %s", strings.TrimSpace(r.Output))
+	}
+	if r := gw("push", "-q", "--force", "origin", "HEAD:refs/heads/"+branch); !r.OK() {
+		return fmt.Errorf("git push: %s", strings.TrimSpace(r.Output))
+	}
+	body := "Hallazgo del fuzzer propuesto por el loop. **Revisa el requerimiento y los criterios `accept` (comandos que el loop ejecutará sin supervisión) antes de mergear.** " +
+		"El loop solo trabajará esta iniciativa cuando este PR esté mergeado.\n"
+	r := ghm("pr", "create", "--base", baseBranch, "--head", branch, "--title", "[ws] "+art.Title, "--body", body)
+	if !r.OK() {
+		return fmt.Errorf("gh pr create: %s", strings.TrimSpace(r.Output))
+	}
+	fmt.Fprintf(out, "✓ %s: propuesta abierta para revisión humana: %s\n", id, strings.TrimSpace(r.Stdout))
+	return nil
 }

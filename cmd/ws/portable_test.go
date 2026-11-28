@@ -468,6 +468,11 @@ func TestPortableVerifyShipLoop(t *testing.T) {
 	}
 	must(t, os.WriteFile(reqPath, req, 0o644))
 
+	// the finding is a proposal until a human merges it into the meta-repo
+	origin := filepath.Join(root, "meta-specs.git")
+	git(root, "init", "-q", "--bare", origin)
+	git(ws, "remote", "add", "origin", origin)
+	git(ws, "push", "-q", "-u", "origin", "HEAD")
 	out = ok("loop", "--no-fuzz", "--auto-merge")
 	for _, want := range []string{"VERDICT: PASS", "reglas, checks y aceptación en checkout limpio", "shipped"} {
 		if !strings.Contains(out, want) {

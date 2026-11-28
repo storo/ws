@@ -146,6 +146,10 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+          # ws registra el avance en el meta-repo (git push): necesita el mismo token de escritura.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
         run: ws publish --continue
       - name: Guardar iniciativas, evidencia y veredictos
         if: always()
