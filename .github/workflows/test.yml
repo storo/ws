@@ -25,7 +25,7 @@ jobs:
         # the Windows-specific coverage actually ran (not skipped).
         run: go test ./... -count=1
       - name: portable flow and platform shell (verbose)
-        run: go test ./cmd/ws ./internal/run -count=1 -v -run "TestPortableFlow|TestWindowsShellKeepsQuotes|TestShell"
+        run: go test ./cmd/ws ./internal/run -count=1 -v -run "TestPortable|TestWindowsShellKeepsQuotes|TestShell"
       - name: race
         if: runner.os == 'Linux'
         run: go test ./... -count=1 -race
