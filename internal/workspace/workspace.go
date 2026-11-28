@@ -65,6 +65,8 @@ func Sync(m *manifest.Manifest, only []string, out io.Writer) error {
 	return EnsureSetup(m, only, out)
 }
 
+var lockfiles = []string{"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "go.sum", "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "requirements.txt", "Gemfile.lock", "composer.lock"}
+
 // EnsureSetup runs each project's `setup` (e.g. `npm ci`) once per checkout and per setup
 // command, so a fresh clone is usable by check, verify, fuzz and the loop and not only by ship's
 // clean checkout. A marker inside .git records that it ran.
@@ -76,8 +78,22 @@ func EnsureSetup(m *manifest.Manifest, only []string, out io.Writer) error {
 		if p.Setup == "" || !gitx.IsRepo(dir) {
 			continue
 		}
-		sum := sha256.Sum256([]byte(p.Setup))
-		marker := filepath.Join(dir, ".git", "ws-setup-"+hex.EncodeToString(sum[:6]))
+		// The marker covers the setup command AND the dependency lockfiles: when a sync pulls a
+		// new lockfile, setup runs again instead of checking against stale dependencies.
+		h := sha256.New()
+		h.Write([]byte(p.Setup))
+		for _, lock := range lockfiles {
+			if b, err := os.ReadFile(filepath.Join(dir, lock)); err == nil {
+				h.Write([]byte("\x00" + lock + "\x00"))
+				h.Write(b)
+			}
+		}
+		gd := run.Git(run.Opts{Dir: dir}, "rev-parse", "--absolute-git-dir")
+		gitDir := strings.TrimSpace(gd.Stdout)
+		if !gd.OK() || gitDir == "" {
+			gitDir = filepath.Join(dir, ".git")
+		}
+		marker := filepath.Join(gitDir, "ws-setup-"+hex.EncodeToString(h.Sum(nil)[:6]))
 		if _, err := os.Stat(marker); err == nil {
 			continue
 		}

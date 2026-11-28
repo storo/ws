@@ -84,7 +84,8 @@ Un cambio compatible entre dos repos (p. ej. `lib` publica algo y `api` lo consu
   - `publish` tiene el token de push/PR/merge (`WS_REPOS_TOKEN`) pero **no ejecuta agentes, node ni código de ningún proyecto**: `ws publish` empuja exactamente esos SHAs y abre los PRs. Del artefacto solo toma SHAs y registros; nada de lo que decide el destino o la política:
     - Repos, rama base y evidencia salen de su propio `ws.yaml`; la rama es siempre `ws/<id>` y nunca puede ser la base.
     - Cada SHA debe descender de la rama base real del repo (se lee de origin) y añadir commits.
-    - El auto-merge lo decide el job (`--auto-merge`) y solo aplica a proyectos con `verify` en su propio `ws.yaml`.
+    - Si una aprobación falla, las demás se publican igual, el error se informa al final y los registros ya importados se commitean (los pasos siguientes del workflow corren con `if: always()`).
+    - El auto-merge lo decide el job (`--auto-merge`) y solo aplica a proyectos con `verify` en su propio `ws.yaml`. Esto es más estricto que `ws ship` local, donde también cuentan los criterios de aceptación deterministas, porque el job de publicación no puede confiar en los criterios que trae el artefacto.
     - Un SHA que toca `.github/` (o CI de GitLab) no se publica sin supervisión: lo revisa un humano con `ws ship` local.
     - Límite honesto: quien corre agentes y código de proyecto (`evaluate`) también produce los SHAs y los registros. `publish` no puede probar que la aprobación sea genuina sin volver a ejecutar ese código con el token. Lo que impide que un `evaluate` comprometido mergee commits arbitrarios es la protección de rama de cada repo (checks requeridos, revisión), nunca ws; por eso el auto-merge exige checks requeridos y `verify` en el `ws.yaml` del job de publicación.
     - Solo se importan `initiative.yaml`, `requirement.md`, `verdicts/` y `evidence/` de ids válidos; el requerimiento de una iniciativa ya existente no puede cambiar. El código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
@@ -145,7 +146,7 @@ ws loop --auto-merge            # base limpia → sync → fuzz → por iniciati
 
 Fuzzers:
 
-- **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit 1 es un hallazgo, salvo que la salida sea un fallo de herramienta (módulo o script inexistente, error de build o de sintaxis, comando no encontrado), que se trata como error del fuzzer.
+- **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit 1 es un hallazgo (configurable por fuzzer con `finding_exits: [1, 101]`; cualquier otro código es un fallo del fuzzer), salvo que la salida sea un fallo de herramienta (módulo o script inexistente, error de build o de sintaxis, comando no encontrado), que se trata como error del fuzzer.
 - **UI "como usuario"**: `verify/fuzz.mjs` con `server: true` levanta la app con la config de `verify` y la recorre al azar con Playwright. Hace clicks, llena campos con valores borde (vacío, 5000 caracteres, unicode, inyección), Enter, back y reload. Falla ante excepciones, `console.error`, HTTP 5xx o crash.
   - La semilla se imprime como `WS_REPRO_ENV: WS_FUZZ_SEED=<n>` y queda fijada en el criterio de aceptación del fix.
   - Los fuzzers `server: true` deben declarar su hallazgo con una línea `WS_FINDING:` además del exit 1; sin ella, un exit 1 es un fallo del fuzzer. Solo el exit 1 es un hallazgo. Cualquier otro resultado (exit 2 del propio fuzzer, comando inexistente, kill, timeout, falta de Playwright o del navegador) no abre iniciativa; se informa al final y los demás fuzzers y las iniciativas pendientes siguen corriendo.

@@ -445,3 +445,76 @@ func mustLoad(t *testing.T, m *manifest.Manifest, id string) *initiative.Initiat
 	must(t, err)
 	return in
 }
+
+// Exit codes that mean "finding" are configurable; anything else is a broken fuzzer.
+func TestFuzzFindingExitsAreConfigurable(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "fe")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: cargo\n        run: \"echo 'test result: FAILED' && exit 101\"\n        finding_exits: [101]")
+	e.commitMeta("fuzz")
+	e.wsOK("sync")
+	contains(t, e.wsFail("fuzz"), "falla → iniciativa") // findings make ws fuzz exit 1
+	m, _ := manifest.Load(e.dir)
+	if list, _ := initiative.List(m); len(list) != 1 {
+		t.Fatalf("exit 101 declared as a finding must open one initiative, got %d", len(list))
+	}
+}
+
+// A real app failure whose output mentions files or errors is still a finding.
+func TestFuzzOutputMentioningFilesIsStillAFinding(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "fe2")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: files\n        run: \"echo 'FAIL: open config.json: no such file or directory (ENOENT, SyntaxError in input)' && exit 1\"")
+	e.commitMeta("fuzz")
+	e.wsOK("sync")
+	contains(t, e.wsFail("fuzz"), "falla → iniciativa") // findings make ws fuzz exit 1
+	m, _ := manifest.Load(e.dir)
+	if list, _ := initiative.List(m); len(list) != 1 {
+		t.Fatalf("a real failure must open an initiative, got %d", len(list))
+	}
+}
+
+// One broken approval does not stop the rest from publishing; its error is reported.
+func TestPublishContinuesAfterABadApproval(t *testing.T) {
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	bad := filepath.Join(exp, "aaa-bad")
+	must(t, os.MkdirAll(bad, 0o755))
+	must(t, os.WriteFile(filepath.Join(bad, "approval.json"), []byte("{not json"), 0o644))
+	out := e.wsFail("publish", exp)
+	contains(t, out, "aaa-bad")
+	contains(t, out, "https://example.test/acme-lib/pull/1")
+}
+
+// Setup runs again when a lockfile changes, not only when the setup command does.
+func TestSetupReRunsWhenLockfileChanges(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "lk")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    setup: echo ran >> SETUP_COUNT")
+	e.commitMeta("setup")
+	e.wsOK("sync")
+	lib := filepath.Join(e.dir, "projects", "lib")
+	count := func() int {
+		b, _ := os.ReadFile(filepath.Join(lib, "SETUP_COUNT"))
+		return strings.Count(string(b), "ran")
+	}
+	if count() != 1 {
+		t.Fatalf("setup should have run once, ran %d", count())
+	}
+	e.wsOK("check")
+	if count() != 1 {
+		t.Fatalf("setup must not rerun while nothing changed, ran %d", count())
+	}
+	must(t, os.WriteFile(filepath.Join(lib, "package-lock.json"), []byte(`{"v":2}`), 0o644))
+	e.wsOK("check")
+	if count() != 2 {
+		t.Fatalf("setup must rerun after the lockfile changed, ran %d", count())
+	}
+}

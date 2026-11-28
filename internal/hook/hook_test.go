@@ -91,6 +91,9 @@ func TestBashGuardIsPathAware(t *testing.T) {
 		{root, "unset CLAUDECODE; ws initiative new x", true},
 		{root, "env -u WS_ROLE ws judge run a", true},
 		{root, "ws publish approved", true},
+		{root, `ws initiative new x --projects api --requirement "document how to publish the SDK"`, false},
+		{root, `ws initiative new x --requirement 'fix ship date bug in the loop' --accept "api=go test ./loop"`, false},
+		{root, `bash -c "ws ship abc"`, true},
 		{root, "ws initiative new x --projects api --requirement y", false},
 	}
 	for _, c := range cases {

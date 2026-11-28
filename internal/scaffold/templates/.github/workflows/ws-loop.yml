@@ -122,8 +122,13 @@ jobs:
           flag=""
           if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
           if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved" $flag; fi
-          ws publish --continue
+      - name: Avanzar el orden de merge
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+        run: ws publish --continue
       - name: Guardar iniciativas, evidencia y veredictos
+        if: always()
         env:
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf

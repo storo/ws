@@ -355,7 +355,7 @@ func publishEvidence(m *manifest.Manifest, in *initiative.Initiative, dryRun boo
 	var pub published
 	relDir := "initiatives/" + in.ID
 	if dryRun {
-		fmt.Fprintf(out, "(dry-run) meta-repo: git add %s && git commit && git push origin HEAD\n", relDir)
+		fmt.Fprintf(out, "(dry-run) meta-repo: git add %s && git commit && git push origin <sha de la evidencia>\n", relDir)
 		return pub, nil
 	}
 	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
@@ -379,8 +379,13 @@ func publishEvidence(m *manifest.Manifest, in *initiative.Initiative, dryRun boo
 		fmt.Fprintf(out, "• meta-repo sin remote origin: evidencia commiteada localmente (%s); los PRs la referencian por ruta\n", short(pub.SHA))
 		return pub, nil
 	}
-	if r := gitm("push", "origin", "HEAD"); !r.OK() {
-		return pub, fmt.Errorf("meta-repo: no se pudo publicar la evidencia (git push origin HEAD): %s", strings.TrimSpace(r.Output))
+	// Push exactly the commit the PR bodies will link, never whatever HEAD points to later.
+	branch := gitm("rev-parse", "--abbrev-ref", "HEAD")
+	if !branch.OK() || strings.TrimSpace(branch.Stdout) == "HEAD" {
+		return pub, fmt.Errorf("meta-repo: HEAD desacoplado; cambia a una rama para publicar la evidencia")
+	}
+	if r := gitm("push", "origin", pub.SHA+":refs/heads/"+strings.TrimSpace(branch.Stdout)); !r.OK() {
+		return pub, fmt.Errorf("meta-repo: no se pudo publicar la evidencia (git push origin %s): %s", short(pub.SHA), strings.TrimSpace(r.Output))
 	}
 	if mm := githubRe.FindStringSubmatch(strings.TrimSpace(origin.Stdout)); mm != nil {
 		pub.WebBase = "https://github.com/" + mm[1] + "/" + mm[2]

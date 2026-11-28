@@ -104,6 +104,22 @@ type Fuzz struct {
 	// Server starts the app with the project's verify config (start, ready_url, base_url,
 	// feature_map) around the command, for fuzzers that drive the running app like a user.
 	Server bool `yaml:"server,omitempty"`
+	// FindingExits are the exit codes that mean "found a problem in the app" (default: 1).
+	// Any other non-zero code is a failure of the fuzzer itself (e.g. cargo test uses 101).
+	FindingExits []int `yaml:"finding_exits,omitempty"`
+}
+
+// IsFindingExit reports whether code is one of the fuzz target's finding exit codes.
+func (f Fuzz) IsFindingExit(code int) bool {
+	if len(f.FindingExits) == 0 {
+		return code == 1
+	}
+	for _, c := range f.FindingExits {
+		if c == code {
+			return true
+		}
+	}
+	return false
 }
 
 // Find walks up from dir until it finds ws.yaml.
@@ -269,6 +285,11 @@ func (m *Manifest) Validate() error {
 		for _, f := range p.Fuzz {
 			if f.Name == "" || strings.TrimSpace(f.Run) == "" {
 				errs = append(errs, fmt.Sprintf("proyecto %q: cada fuzz necesita name y run", p.Name))
+			}
+			for _, c := range f.FindingExits {
+				if c <= 0 || c > 255 {
+					return fmt.Errorf("proyecto %q: fuzz %q: finding_exits debe tener códigos entre 1 y 255", p.Name, f.Name)
+				}
 			}
 			if f.Server && (p.Verify == nil || p.Verify.Start == "" || p.Verify.BaseURL == "") {
 				errs = append(errs, fmt.Sprintf("proyecto %q: fuzz %q con server: true requiere verify.start y verify.base_url", p.Name, f.Name))

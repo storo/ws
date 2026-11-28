@@ -64,9 +64,9 @@ func dedupeKey(project, target, output string) string {
 }
 
 // toolingFailureRe matches output of a command that failed before it could test anything
-// (missing script or module, build or syntax error, command not found). Exit 1 alone cannot
+// (missing script or module, failed build, command not found); the pattern is deliberately narrow so that app failures mentioning files or errors are never discarded. Exit 1 alone cannot
 // tell a finding from these: node and go both exit 1 for them.
-var toolingFailureRe = regexp.MustCompile(`(?i)(\[build failed\]|\[setup failed\]|cannot find module|MODULE_NOT_FOUND|command not found|is not recognized as an internal|SyntaxError|ReferenceError|no such file or directory|ENOENT)`)
+var toolingFailureRe = regexp.MustCompile(`(?i)(\[build failed\]|\[setup failed\]|cannot find module|MODULE_NOT_FOUND|command not found|is not recognized as an internal or external command)`)
 
 // fuzzerBroke reports an exit 1 that is the fuzzer's or its environment's failure, not the
 // app's. UI fuzzers (server: true, the verify/fuzz.mjs convention) must declare their finding
@@ -137,7 +137,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 			// Only exit 1 is a finding about the app. Anything else (exit 2 by the verify/fuzz.mjs
 			// convention, command not found, killed, timeout, spawn error) means the fuzzer
 			// itself or its environment broke: no initiative, but the other fuzzers still run.
-			if r.TimedOut || r.Err != nil || r.ExitCode != 1 || fuzzerBroke(f, r.Output) {
+			if r.TimedOut || r.Err != nil || r.ExitCode == 0 || !f.IsFindingExit(r.ExitCode) || fuzzerBroke(f, r.Output) {
 				broken = append(broken, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio o del entorno (exit %d, timeout=%v), no se abre iniciativa:\n%s", name, f.Name, r.ExitCode, r.TimedOut, run.Tail(r.Output, 20)))
 				fmt.Fprintf(out, "  ! error del fuzzer (exit %d), sin iniciativa\n", r.ExitCode)
 				continue

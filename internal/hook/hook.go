@@ -272,7 +272,12 @@ func inGitDir(abs string) bool {
 
 var agentEnvTamperRe = regexp.MustCompile(`(?i)(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|\b(CLAUDECODE|WS_ROLE)=\s`)
 
+// freeTextFlagRe matches flags whose quoted value is prose (a requirement, a title, a shell
+// snippet stored as data) and never a command ws runs on its own: `--requirement "... publish ..."`.
+var freeTextFlagRe = regexp.MustCompile(`(--(?:requirement|title|description|accept|check|layer-note)(?:=|\s+))("[^"]*"|'[^']*')`)
+
 func privileged(cmd string) bool {
+	cmd = freeTextFlagRe.ReplaceAllString(cmd, `${1}""`)
 	// Hiding the agent environment from ws (so it takes the session for a human) is itself
 	// privileged, wherever in the command line the ws call is.
 	if agentEnvTamperRe.MatchString(cmd) && wsWordRe.MatchString(cmd) {

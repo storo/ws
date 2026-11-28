@@ -422,6 +422,7 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		return err
 	}
 	published := 0
+	var failures []error
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), "_") {
 			continue
@@ -432,24 +433,30 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 			continue
 		}
 		if err != nil {
-			return err
+			failures = append(failures, err)
+			continue
 		}
 		var ap Approval
 		if err := json.Unmarshal(raw, &ap); err != nil {
-			return fmt.Errorf("%s: %w", apPath, err)
+			failures = append(failures, fmt.Errorf("%s: %w", apPath, err))
+			continue
 		}
 		if ap.Initiative != e.Name() || !idRe.MatchString(ap.Initiative) || len(ap.Targets) == 0 {
-			return fmt.Errorf("%s: aprobación inválida", apPath)
+			failures = append(failures, fmt.Errorf("%s: aprobación inválida", apPath))
+			continue
 		}
+		// One bad approval must not keep the others from publishing: errors are collected.
 		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, autoMerge, out); err != nil {
-			return fmt.Errorf("%s: %w", ap.Initiative, err)
+			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
+			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
+			continue
 		}
 		published++
 	}
-	if published == 0 {
+	if published == 0 && len(failures) == 0 {
 		fmt.Fprintln(out, "(no hay aprobaciones que publicar)")
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge bool, out io.Writer) error {

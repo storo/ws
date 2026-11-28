@@ -140,6 +140,10 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 		}
 	}
 	all := m.TopoOrder(keys(snap))
+	for _, name := range all { // metadata left by a crashed earlier run
+		pp, _ := m.Project(name)
+		run.Git(run.Opts{Dir: m.Dir(pp)}, "worktree", "prune")
+	}
 	scope := in.Scope(m) // what is checked; upstream projects are only present, not checked
 	for _, name := range all {
 		p, _ := m.Project(name)
