@@ -294,7 +294,7 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		// A PR recorded by an earlier attempt: reuse it if still open for this SHA.
 		if prev := in.PRs[t.Name]; prev != "" {
 			if r := gh(t, "pr", "view", prev, "--json", "state,headRefOid,baseRefName", "--jq", `.state + " " + .headRefOid + " " + .baseRefName`); r.OK() {
-				if f := strings.Fields(r.Stdout); len(f) == 3 && f[0] == "OPEN" && f[2] == t.Base {
+				if f := strings.Fields(r.Stdout); len(f) == 3 && f[0] == "OPEN" && f[1] == t.SHA && f[2] == t.Base {
 					url = prev
 				}
 			}
@@ -711,6 +711,11 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), in); err != nil {
 			return err
 		}
+		// The evaluate job may report needs-human (3 FAILs): that is a stop, not something to
+		// publish over.
+		if in.Status == initiative.StatusNeedsHuman {
+			return fmt.Errorf("la evaluación dejó la iniciativa en needs-human: un humano debe revisarla, no se publica")
+		}
 	}
 	// Nothing about where to push comes from the artifact: the branch is always ws/<id>.
 	if in.Branch != "ws/"+in.ID {
@@ -909,6 +914,7 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var imported []string // only these paths are committed, never other local changes
 	for _, e := range ents {
 		if !e.IsDir() || !idRe.MatchString(e.Name()) {
 			fmt.Fprintf(out, "• registro ignorado en la aprobación: %q\n", e.Name())
@@ -927,15 +933,19 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 		if err := mergeRecordState(m, recDir, prev); err != nil {
 			return fmt.Errorf("%s: %w", e.Name(), err)
 		}
+		imported = append(imported, filepath.ToSlash(filepath.Join("initiatives", e.Name())))
 	}
-	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
-	if r := gitm("add", "--", "initiatives"); !r.OK() {
-		return fmt.Errorf("meta-repo: git add initiatives: %s", strings.TrimSpace(r.Output))
-	}
-	if r := gitm("diff", "--cached", "--quiet", "--", "initiatives"); r.ExitCode != 1 {
+	if len(imported) == 0 {
 		return nil
 	}
-	if r := gitm("commit", "-m", "ws loop: estado de iniciativas", "--", "initiatives"); !r.OK() {
+	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
+	if r := gitm(append([]string{"add", "--"}, imported...)...); !r.OK() {
+		return fmt.Errorf("meta-repo: git add initiatives: %s", strings.TrimSpace(r.Output))
+	}
+	if r := gitm(append([]string{"diff", "--cached", "--quiet", "--"}, imported...)...); r.ExitCode != 1 {
+		return nil
+	}
+	if r := gitm(append([]string{"commit", "-m", "ws loop: estado de iniciativas", "--"}, imported...)...); !r.OK() {
 		return fmt.Errorf("meta-repo: commit de iniciativas: %s", strings.TrimSpace(r.Output))
 	}
 	fmt.Fprintln(out, "✓ registros de iniciativas del loop commiteados en el meta-repo")

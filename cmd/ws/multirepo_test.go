@@ -1156,34 +1156,7 @@ func TestSignedApprovalRecordCannotRewriteOrCreateSpecs(t *testing.T) {
 		t.Fatalf("test setup: nothing to forge in\n%s", raw)
 	}
 	must(t, os.WriteFile(yamlPath, []byte(forged), 0o644))
-	resign := func() {
-		// same algorithm as gate.treeDigest + HMAC-SHA256 of approval.json
-		var files []string
-		filepath.WalkDir(recDir, func(p string, d os.DirEntry, err error) error {
-			if err == nil && d.Type().IsRegular() {
-				rel, _ := filepath.Rel(recDir, p)
-				files = append(files, filepath.ToSlash(rel))
-			}
-			return nil
-		})
-		sort.Strings(files)
-		h := sha256.New()
-		for _, f := range files {
-			b, _ := os.ReadFile(filepath.Join(recDir, filepath.FromSlash(f)))
-			fmt.Fprintf(h, "%s\x00%d\x00", f, len(b))
-			h.Write(b)
-		}
-		apPath := filepath.Join(exp, id, "approval.json")
-		var ap map[string]any
-		b, _ := os.ReadFile(apPath)
-		must(t, json.Unmarshal(b, &ap))
-		ap["record"] = hex.EncodeToString(h.Sum(nil))
-		nb, _ := json.MarshalIndent(ap, "", "  ")
-		must(t, os.WriteFile(apPath, nb, 0o644))
-		mac := hmac.New(sha256.New, []byte(key))
-		mac.Write(nb)
-		must(t, os.WriteFile(filepath.Join(exp, id, "approval.sig"), []byte(hex.EncodeToString(mac.Sum(nil))), 0o644))
-	}
+	resign := func() { resignApproval(t, exp, id, key) }
 	resign()
 	_, _ = e.ws("", "publish", exp)
 	after, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "initiative.yaml"))
@@ -1269,4 +1242,56 @@ func reopenInitiative(t *testing.T, e *env, id string) {
 	raw, err := os.ReadFile(p)
 	must(t, err)
 	must(t, os.WriteFile(p, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: in-progress")), 0o644))
+}
+
+// resignApproval recomputes the record digest of an exported approval and signs it with key,
+// as an evaluate job that holds the key could.
+func resignApproval(t *testing.T, exp, id, key string) {
+	t.Helper()
+	recDir := filepath.Join(exp, id, "initiative")
+	var files []string
+	filepath.WalkDir(recDir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			rel, _ := filepath.Rel(recDir, p)
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		b, _ := os.ReadFile(filepath.Join(recDir, filepath.FromSlash(f)))
+		fmt.Fprintf(h, "%s\x00%d\x00", f, len(b))
+		h.Write(b)
+	}
+	apPath := filepath.Join(exp, id, "approval.json")
+	var ap map[string]any
+	b, _ := os.ReadFile(apPath)
+	must(t, json.Unmarshal(b, &ap))
+	ap["record"] = hex.EncodeToString(h.Sum(nil))
+	nb, _ := json.MarshalIndent(ap, "", "  ")
+	must(t, os.WriteFile(apPath, nb, 0o644))
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write(nb)
+	must(t, os.WriteFile(filepath.Join(exp, id, "approval.sig"), []byte(hex.EncodeToString(mac.Sum(nil))), 0o644))
+}
+
+// A signed evaluate job that reports needs-human stops the publication; it does not ship over it.
+func TestSignedNeedsHumanFromEvaluateIsNotPublished(t *testing.T) {
+	const key = "k-nh"
+	t.Setenv("WS_APPROVAL_KEY", key)
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	yp := filepath.Join(exp, id, "initiative", "initiative.yaml")
+	raw, err := os.ReadFile(yp)
+	must(t, err)
+	must(t, os.WriteFile(yp, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: needs-human")), 0o644))
+	resignApproval(t, exp, id, key)
+	contains(t, e.wsFail("publish", exp), "needs-human")
+	after, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "initiative.yaml"))
+	if strings.Contains(string(after), "status: shipped") || strings.Contains(ghLog(e), "pr create") {
+		t.Fatalf("a needs-human evaluation was published:\n%s\n%s", after, ghLog(e))
+	}
 }

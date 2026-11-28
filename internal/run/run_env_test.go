@@ -29,7 +29,7 @@ func TestAgentEnvironStripsCredentials(t *testing.T) {
 func TestProjectEnvironStripsCommonCredentialNames(t *testing.T) {
 	var in []string
 	gone := []string{"KEY", "APIKEY", "MYPAT", "GITLAB_PAT", "PAT", "CI_JOB_JWT", "JWT", "DOCKER_AUTH_CONFIG", "NPM_CONFIG__AUTH",
-		"DB_PASS", "DB_PASS_1", "OPENAI_KEY", "SOME_KEY_ID", "SESSION_COOKIE", "ANTHROPIC_API_KEY", "ANTHROPIC_FOO", "WS_APPROVAL_KEY"}
+		"DB_PASS", "DB_PASS_1", "OPENAI_KEY", "SOME_KEY_ID", "SESSION_COOKIE", "GPG_PASSPHRASE", "PASSPHRASE", "KEYFILE", "KEYRING", "KEYS", "KEY1", "PAT_VALUE", "PAT1", "HELLO_PAT_X", "ANTHROPIC_API_KEY", "ANTHROPIC_FOO", "WS_APPROVAL_KEY"}
 	for _, k := range gone {
 		in = append(in, k+"=sekret")
 	}

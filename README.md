@@ -181,3 +181,10 @@ go test -race ./...
 - Los chequeos de `publish` (la iniciativa debe estar commiteada; no se publica una en `needs-human`/`shipped`; la spec commiteada debe coincidir con el hash evaluado) corren también para artefactos sin firmar (`WS_ALLOW_UNSIGNED=1`).
 - `mergeRecordState` no escribe nada (ni veredictos ni evidencia) sobre una iniciativa `needs-human`/`shipped` ni si la spec del registro no es la commiteada.
 - El filtro de entorno del código del proyecto cubre además `KEY` a secas, `*_PASS`, `*PAT`, `*JWT`, `*AUTH*`; sigue siendo una lista de nombres.
+
+### Ciclo 8, ronda 2
+
+- Un `needs-human` reportado por el job de evaluación (registro firmado) detiene la publicación; no se publica ni se pisa con `shipped`.
+- La importación de `_initiatives` commitea solo las rutas importadas, no otros cambios locales de `initiatives/`.
+- Un PR registrado solo se reutiliza si está abierto, apunta a la base registrada y su `headRefOid` es el SHA aprobado.
+- El filtro de entorno ahora descarta cualquier nombre que contenga `KEY`, `PASS`, `AUTH`, `JWT`, `COOKIE` o `PAT` seguido de `_`/dígito/fin.
