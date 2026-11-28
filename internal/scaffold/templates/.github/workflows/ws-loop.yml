@@ -28,7 +28,7 @@ on:
       auto_merge:
         description: Activar auto-merge de los PRs aprobados (en orden de dependencias)
         type: boolean
-        default: true
+        default: false
 
 # Los avisos `merged` van en su propio grupo: no compiten con una evaluación larga ni se pierden.
 concurrency:
@@ -81,7 +81,8 @@ jobs:
           GIT_CONFIG_VALUE_1: https://github.com/
         run: |
           flag=""
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
+          # Auto-merge es opt-in: input de workflow_dispatch o variable de repo WS_AUTO_MERGE=true.
+          if [ "${{ inputs.auto_merge }}" = "true" ] || [ "${{ vars.WS_AUTO_MERGE }}" = "true" ]; then flag="--auto-merge"; fi
           ws loop $flag --export "$RUNNER_TEMP/approved"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -133,7 +134,9 @@ jobs:
           GIT_CONFIG_VALUE_1: https://github.com/
         run: |
           flag=""
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
+          # Auto-merge es opt-in: input de workflow_dispatch o variable de repo WS_AUTO_MERGE=true.
+          if [ "${{ inputs.auto_merge }}" = "true" ] || [ "${{ vars.WS_AUTO_MERGE }}" = "true" ]; then flag="--auto-merge"; fi
+          if [ -n "$flag" ] && [ -z "$WS_APPROVAL_KEY" ]; then echo "auto-merge exige el secreto WS_APPROVAL_KEY (aprobaciones firmadas)"; exit 1; fi
           if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved" $flag; fi
       - name: Avanzar el orden de merge
         if: always()

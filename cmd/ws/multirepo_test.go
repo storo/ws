@@ -662,3 +662,38 @@ func TestContinueUsesRecordedEvidence(t *testing.T) {
 		t.Fatalf("api must stay manual:\n%s", ghLog(e))
 	}
 }
+
+// A record forged in the artifact must not carry PR URLs, SHAs, merge states or evidence into the
+// meta-repo: --continue acts on them with the write token.
+func TestPublishDiscardsForgedPublicationState(t *testing.T) {
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	forged := filepath.Join(exp, "_initiatives", "evil-1")
+	must(t, os.MkdirAll(forged, 0o755))
+	must(t, os.WriteFile(filepath.Join(forged, "initiative.yaml"), []byte(`id: evil-1
+title: forged
+projects: [lib]
+branch: ws/evil-1
+status: shipped
+source: agent
+created: 2026-01-01T00:00:00Z
+prs:
+  lib: https://github.com/victim/other/pull/99
+shas:
+  lib: 1111111111111111111111111111111111111111
+merge:
+  lib: waiting
+evidence:
+  lib: true
+`), 0o644))
+	must(t, os.WriteFile(filepath.Join(forged, "requirement.md"), []byte("# x\n"), 0o644))
+	e.wsOK("publish", exp)
+	b, err := os.ReadFile(filepath.Join(e.dir, "initiatives", "evil-1", "initiative.yaml"))
+	must(t, err)
+	for _, bad := range []string{"victim/other", "1111111", "waiting", "evidence", "status: shipped"} {
+		if strings.Contains(string(b), bad) {
+			t.Fatalf("forged publication state survived (%q):\n%s", bad, b)
+		}
+	}
+}

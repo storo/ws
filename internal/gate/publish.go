@@ -746,7 +746,14 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 			fmt.Fprintf(out, "• registro ignorado en la aprobación: %q\n", e.Name())
 			continue
 		}
+		// Publication state (PR URLs, SHAs, merge states, evidence, shipped status) is written only by
+		// this job. Whatever the artifact says about it is discarded: the record comes from code that
+		// ran agents, and --continue acts on these fields with the write token.
+		prev, _ := initiative.Load(m, e.Name())
 		if err := copyRecord(filepath.Join(src, e.Name()), filepath.Join(initiative.Root(m), e.Name())); err != nil {
+			return fmt.Errorf("%s: %w", e.Name(), err)
+		}
+		if err := resetPublicationState(m, e.Name(), prev); err != nil {
 			return fmt.Errorf("%s: %w", e.Name(), err)
 		}
 	}
@@ -802,4 +809,29 @@ func reopenAfterFailedPublish(m *manifest.Manifest, id string, out io.Writer) {
 		return
 	}
 	fmt.Fprintf(out, "• %s: la publicación falló; la iniciativa vuelve a in-progress y el loop la evaluará de nuevo\n", id)
+}
+
+// resetPublicationState overwrites the publication fields of an imported record with the ones the
+// meta-repo already had (none for a new initiative).
+func resetPublicationState(m *manifest.Manifest, id string, prev *initiative.Initiative) error {
+	in, err := initiative.Load(m, id)
+	if err != nil {
+		return fmt.Errorf("registro importado inválido: %w", err)
+	}
+	in.PRs, in.SHAs, in.Merge, in.Evidence = nil, nil, nil, nil
+	prevShipped := false
+	if prev != nil {
+		in.PRs, in.SHAs, in.Merge, in.Evidence = prev.PRs, prev.SHAs, prev.Merge, prev.Evidence
+		prevShipped = prev.Status == initiative.StatusShipped
+	}
+	if in.Status == initiative.StatusShipped && !prevShipped {
+		in.Status = initiative.StatusInProgress
+		if prev != nil {
+			in.Status = prev.Status
+		}
+	}
+	if prevShipped {
+		in.Status = prev.Status
+	}
+	return in.Save()
 }
