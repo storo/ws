@@ -69,6 +69,9 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 			return nil, err
 		}
 	}
+	if err := workspace.EnsureSetup(m, nil, out); err != nil {
+		return nil, err
+	}
 	var fuzzErr error
 	if !o.NoFuzz {
 		// A broken fuzzer must not starve the initiatives already waiting: report it at the end.

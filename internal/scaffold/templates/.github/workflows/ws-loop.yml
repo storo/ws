@@ -18,7 +18,9 @@ name: ws loop
 
 on:
   repository_dispatch:
-    types: [release]
+    # release: evalúa y publica. merged: solo avanza el orden de merge (ws publish --continue);
+    # avísalo desde los repos de proyecto al mergear un PR de ws para no esperar al cron.
+    types: [release, merged]
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:
@@ -37,6 +39,7 @@ env:
 
 jobs:
   evaluate:
+    if: github.event.action != 'merged'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     permissions:

@@ -2,8 +2,15 @@
 package workspace
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/storo/ws/internal/run"
 	"sort"
 	"strings"
 
@@ -54,6 +61,39 @@ func Sync(m *manifest.Manifest, only []string, out io.Writer) error {
 	}
 	if len(failed) > 0 {
 		return fmt.Errorf("sync falló en: %s", strings.Join(failed, ", "))
+	}
+	return EnsureSetup(m, only, out)
+}
+
+// EnsureSetup runs each project's `setup` (e.g. `npm ci`) once per checkout and per setup
+// command, so a fresh clone is usable by check, verify, fuzz and the loop and not only by ship's
+// clean checkout. A marker inside .git records that it ran.
+func EnsureSetup(m *manifest.Manifest, only []string, out io.Writer) error {
+	var failed []string
+	for _, name := range selected(m, only) {
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		if p.Setup == "" || !gitx.IsRepo(dir) {
+			continue
+		}
+		sum := sha256.Sum256([]byte(p.Setup))
+		marker := filepath.Join(dir, ".git", "ws-setup-"+hex.EncodeToString(sum[:6]))
+		if _, err := os.Stat(marker); err == nil {
+			continue
+		}
+		fmt.Fprintf(out, "· %s: setup (%s)\n", name, p.Setup)
+		r := run.Shell(p.Setup, run.Opts{Dir: dir, AgentEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name}})
+		if !r.OK() {
+			fmt.Fprintf(out, "✗ %s: setup falla:\n%s\n", name, run.Tail(r.Output, 20))
+			failed = append(failed, name)
+			continue
+		}
+		if err := os.WriteFile(marker, nil, 0o644); err != nil {
+			fmt.Fprintf(out, "• %s: no se pudo guardar la marca de setup (se repetirá): %v\n", name, err)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("setup falló en: %s", strings.Join(failed, ", "))
 	}
 	return nil
 }

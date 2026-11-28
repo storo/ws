@@ -24,11 +24,19 @@ import (
 // judged, pushed and merged. Ship captures it once at the start and uses only these SHAs.
 type Snapshot map[string]string
 
-// TakeSnapshot records HEAD of every project in scope (the initiative branch for its own
-// projects, the base branch for dependents).
+// fullSet is everything that takes part in the checks: the scope (initiative projects and
+// their dependents) plus the upstream projects they declare in depends_on, because checks
+// routinely read `../lib`. Upstream projects are checked out but not themselves checked.
+func fullSet(m *manifest.Manifest, in *initiative.Initiative) []string {
+	scope := in.Scope(m)
+	return m.TopoOrder(manifest.Union(scope, m.Upstream(scope)))
+}
+
+// TakeSnapshot records HEAD of every project of the full set (the initiative branch for its own
+// projects, the base branch for dependents and upstream projects).
 func TakeSnapshot(m *manifest.Manifest, in *initiative.Initiative) (Snapshot, error) {
 	s := Snapshot{}
-	for _, name := range in.Scope(m) {
+	for _, name := range fullSet(m, in) {
 		p, _ := m.Project(name)
 		sha, err := gitx.HeadSHA(m.Dir(p))
 		if err != nil {
@@ -51,6 +59,11 @@ func (s Snapshot) Unchanged(m *manifest.Manifest) error {
 		sha, err := gitx.HeadSHA(m.Dir(p))
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
+		}
+		if dirty, err := gitx.Dirty(m.Dir(p)); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		} else if dirty {
+			return fmt.Errorf("%s quedó con cambios sin commitear durante ship (¿lo tocó el juez?): lo juzgado ya no es lo commiteado", name)
 		}
 		if sha != s[name] {
 			return fmt.Errorf("%s avanzó de %s a %s durante ship: lo verificado ya no es lo que se pushearía; vuelve a correr ws ship", name, short(s[name]), short(sha))
@@ -119,8 +132,9 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 			}
 		}
 	}
-	scope := m.TopoOrder(keys(snap))
-	for _, name := range scope {
+	all := m.TopoOrder(keys(snap))
+	scope := in.Scope(m) // what is checked; upstream projects are only present, not checked
+	for _, name := range all {
 		p, _ := m.Project(name)
 		dst := filepath.Join(tmp, filepath.FromSlash(p.Path))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -138,7 +152,7 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 	}
 	clean := *m
 	clean.Root = tmp
-	for _, name := range scope {
+	for _, name := range all {
 		p, _ := clean.Project(name)
 		if p.Setup == "" {
 			continue

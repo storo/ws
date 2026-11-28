@@ -300,6 +300,7 @@ func Continue(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) (b
 	state := func(t Target) string {
 		r := gh(t, "pr", "view", in.PRs[t.Name], "--json", "state", "--jq", ".state")
 		if !r.OK() {
+			fmt.Fprintf(out, "! %s: no se pudo leer el estado del PR %s (gh): %s\n", t.Name, in.PRs[t.Name], strings.TrimSpace(r.Output))
 			return ""
 		}
 		return strings.TrimSpace(r.Stdout)
@@ -338,7 +339,13 @@ func Continue(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) (b
 			continue
 		}
 		if !ready {
-			fmt.Fprintf(out, "• %s: sigue esperando a %s\n", t.Name, strings.Join(t.Deps, ", "))
+			why := ""
+			for _, d := range t.Deps {
+				if in.Merge[d] == MergeManual {
+					why += fmt.Sprintf(" (%s es de revisión humana: hay que mergearlo a mano)", d)
+				}
+			}
+			fmt.Fprintf(out, "• %s: sigue esperando a %s%s\n", t.Name, strings.Join(t.Deps, ", "), why)
 			continue
 		}
 		st, err := enableAutoMerge(t, in.PRs[t.Name], out)
@@ -500,6 +507,18 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge bool,
 		}
 		if r := run.Git(run.Opts{Dir: repoDir}, "rev-parse", "refs/ws/base"); strings.TrimSpace(r.Stdout) == a.SHA {
 			return fmt.Errorf("%s: el SHA aprobado es la propia rama base: no hay nada que publicar", a.Name)
+		}
+		// Changes to CI/automation definitions never travel through an unattended publish: with the
+		// write token they could widen their own permissions. A human reviews them.
+		if r := run.Git(run.Opts{Dir: repoDir}, "diff", "--name-only", "refs/ws/base...refs/ws/approved"); !r.OK() {
+			return fmt.Errorf("%s: no se pudo leer el diff del SHA aprobado: %s", a.Name, strings.TrimSpace(r.Output))
+		} else {
+			for _, f := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
+				low := strings.ToLower(strings.TrimSpace(f))
+				if strings.HasPrefix(low, ".github/") || strings.HasPrefix(low, ".gitlab") || low == ".gitlab-ci.yml" {
+					return fmt.Errorf("%s: el SHA aprobado modifica %s; los cambios de CI/automatización no se publican sin revisión humana (hazlo con ws ship local)", a.Name, f)
+				}
+			}
 		}
 		// Evidence for auto-merge is decided by this job's own ws.yaml, not by the artifact:
 		// only a project with runtime verification configured here qualifies.

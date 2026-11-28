@@ -214,9 +214,13 @@ func TestShipOnFreshCloneRunsSetupBeforeChecks(t *testing.T) {
 	e.commitMeta("config")
 	e.wsOK("sync")
 	lib := filepath.Join(e.dir, "projects", "lib")
-	if _, err := os.Stat(filepath.Join(lib, "PREPARED")); err == nil {
-		t.Fatal("precondition: a fresh clone has not run setup")
+	// ws sync prepares fresh clones, so check/verify/fuzz/loop work on them too
+	if _, err := os.Stat(filepath.Join(lib, "PREPARED")); err != nil {
+		t.Fatal("ws sync must run setup on a fresh clone")
 	}
+	e.wsOK("check", "--project", "lib")
+	must(t, os.Remove(filepath.Join(lib, "PREPARED")))
+	e.git(lib, "clean", "-fdxq", "--", ".git/ws-setup-*")
 	reqFile := filepath.Join(e.root, "req.md")
 	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\nagrega X\n\n## Criterios de aceptación\n- [ ] AC1: existe X\n"), 0o644))
 	e.wsOK("initiative", "new", "X", "--projects", "lib", "--requirement-file", reqFile, "--accept", "lib=test -f X")
@@ -316,4 +320,72 @@ func TestFuzzerBreakageIsNotAFindingAndDoesNotStopOthers(t *testing.T) {
 	if len(list) != 1 || !strings.Contains(list[0].Title, "real") {
 		t.Fatalf("only the real finding may open an initiative, got %d: %s", len(list), out)
 	}
+}
+
+// A project that reads ../lib (an upstream it depends on) still passes the clean gate when the
+// initiative only touches the dependent: upstream projects are part of the clean checkout.
+func TestCleanCheckoutIncludesUpstreamProjects(t *testing.T) {
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	apiRemote := e.repo("api", map[string]string{"README.md": "api\n"})
+	e.wsOK("init", ".", "--name", "up")
+	e.wsOK("project", "add", "lib", "--repo", libRemote)
+	e.wsOK("project", "add", "api", "--repo", apiRemote, "--depends-on", "lib", "--check", "reads-lib=test -f ../lib/README.md")
+	e.setLine("judge:", "judge: "+e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`))
+	e.commitMeta("config")
+	e.wsOK("sync")
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\ntoca api\n\n## Criterios de aceptación\n- [ ] AC1: existe X\n"), 0o644))
+	e.wsOK("initiative", "new", "X", "--projects", "api", "--requirement-file", reqFile, "--accept", "api=test -f X")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	must(t, os.WriteFile(filepath.Join(e.dir, "projects", "api", "X"), nil, 0o644))
+	e.wsOK("initiative", "commit", id)
+	e.wsOK("judge", "run", id)
+	contains(t, e.wsOK("ship", id, "--export", filepath.Join(e.root, "approved")), "aprobación exportada")
+}
+
+// A judge that leaves uncommitted edits behind invalidates what it judged.
+func TestShipRefusesWhenJudgeLeavesUncommittedChanges(t *testing.T) {
+	e, id := crossEnv(t)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	dirty := e.script("dirty-judge", `cat >/dev/null
+echo tampered > "`+lib+`/README.md"
+printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`)
+	e.setLine("judge:", "judge: "+dirty)
+	e.commitMeta("dirty judge")
+	e.wsFail("ship", id, "--auto-merge")
+	if log := ghLog(e); strings.Contains(log, "pr create") {
+		t.Fatalf("nothing may be published:\n%s", log)
+	}
+}
+
+// Workflow/CI changes never go through an unattended publish.
+func TestPublishRefusesCIChanges(t *testing.T) {
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.script("gh", `echo "gh $*" >> "`+filepath.Join(e.root, "gh.log")+`"
+case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pull/1;; esac`)
+	e.wsOK("init", ".", "--name", "ci")
+	e.wsOK("project", "add", "lib", "--repo", libRemote)
+	e.setLine("judge:", "judge: "+e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`))
+	e.commitMeta("config")
+	e.wsOK("sync")
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\ncambia el workflow\n\n## Criterios de aceptación\n- [ ] AC1: existe el workflow\n"), 0o644))
+	e.wsOK("initiative", "new", "X", "--projects", "lib", "--requirement-file", reqFile, "--accept", "lib=test -f .github/workflows/x.yml")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	must(t, os.MkdirAll(filepath.Join(lib, ".github", "workflows"), 0o755))
+	must(t, os.WriteFile(filepath.Join(lib, ".github", "workflows", "x.yml"), []byte("on: push\n"), 0o644))
+	e.wsOK("initiative", "commit", id)
+	e.wsOK("judge", "run", id)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	contains(t, e.wsFail("publish", exp), "CI/automatización")
 }

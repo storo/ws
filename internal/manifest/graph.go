@@ -134,3 +134,30 @@ func Union(lists ...[]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// Upstream returns every project the given ones transitively depend on.
+func (m *Manifest) Upstream(names []string) []string {
+	seen := map[string]bool{}
+	var walk func(n string)
+	walk = func(n string) {
+		p, ok := m.Project(n)
+		if !ok {
+			return
+		}
+		for _, d := range p.DependsOn {
+			if !seen[d] {
+				seen[d] = true
+				walk(d)
+			}
+		}
+	}
+	for _, n := range names {
+		walk(n)
+	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}

@@ -34,7 +34,7 @@ ws sync
 cd verify && npm ci && npx playwright install chromium   # verificación web
 ```
 
-Proyectos con dependencias que no viven en git (p. ej. `node_modules`) declaran `setup` en `ws.yaml` para que el checkout limpio de `ws ship` las instale antes de correr los checks:
+Proyectos con dependencias que no viven en git (p. ej. `node_modules`) declaran `setup` en `ws.yaml`. `ws sync` lo corre una vez por clon (marca en `.git`), `check/verify/gate/fuzz/loop` lo garantizan antes de ejecutarse y el checkout limpio de `ws ship` lo corre de nuevo antes de los checks:
 
 ```yaml
   - name: web
@@ -85,6 +85,8 @@ Un cambio compatible entre dos repos (p. ej. `lib` publica algo y `api` lo consu
     - Repos, rama base y evidencia salen de su propio `ws.yaml`; la rama es siempre `ws/<id>` y nunca puede ser la base.
     - Cada SHA debe descender de la rama base real del repo (se lee de origin) y añadir commits.
     - El auto-merge lo decide el job (`--auto-merge`) y solo aplica a proyectos con `verify` en su propio `ws.yaml`.
+    - Un SHA que toca `.github/` (o CI de GitLab) no se publica sin supervisión: lo revisa un humano con `ws ship` local.
+    - Límite honesto: quien corre agentes y código de proyecto (`evaluate`) también produce los SHAs y los registros. `publish` no puede probar que la aprobación sea genuina sin volver a ejecutar ese código con el token. Lo que impide que un `evaluate` comprometido mergee commits arbitrarios es la protección de rama de cada repo (checks requeridos, revisión), nunca ws; por eso el auto-merge exige checks requeridos y `verify` en el `ws.yaml` del job de publicación.
     - Solo se importan `initiative.yaml`, `requirement.md`, `verdicts/` y `evidence/` de ids válidos; el requerimiento de una iniciativa ya existente no puede cambiar. El código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
   - `ws-check.yml` (corre sobre PRs y ejecuta código de proyectos) usa también solo `WS_READ_TOKEN`.
   - Como defensa adicional, en Linux el proceso `ws` se marca no-volcable (`PR_SET_DUMPABLE=0`) para que el código hijo del mismo usuario no pueda leer su entorno por `/proc/<pid>/environ`. No cubre macOS ni Windows: allí la garantía es la separación de jobs.
@@ -95,7 +97,7 @@ Lo que ws impone en cualquier caso:
 
 - **El PASS que mergea lo produce el proceso que mergea**: `ws ship` no confía en la evidencia ni en los veredictos guardados en disco. Antes de abrir PRs:
   1. **Fija los SHAs**: captura el HEAD de cada proyecto del alcance al empezar. Esos mismos valores se verifican, se juzgan, se publican (`git push origin <sha>:refs/heads/<rama>`) y autorizan el merge (`--match-head-commit <sha>`). Si algún HEAD se mueve durante el proceso, ship se niega.
-  2. Arma un **checkout limpio de todo el conjunto de repos del alcance** (los proyectos de la iniciativa y sus dependientes, cada uno en su SHA y con las mismas rutas relativas, para que `../lib` resuelva igual que en tu máquina). Corre primero el `setup` de cada proyecto (p. ej. `npm ci`) y luego reglas, checks, criterios de aceptación y verify. Un archivo ignorado, excluido (`.git/info/exclude`) o sin commitear no puede hacer pasar un cambio, y un clon recién hecho no necesita `setup` previo.
+  2. Arma un **checkout limpio de todo el conjunto de repos del alcance** (los proyectos de la iniciativa y sus dependientes, cada uno en su SHA y con las mismas rutas relativas, para que `../lib` resuelva igual que en tu máquina). Incluye también los proyectos de los que dependen (`depends_on`), que se checkoutean sin chequearse. Corre primero el `setup` de cada proyecto (p. ej. `npm ci`) y luego reglas, checks, criterios de aceptación y verify. Un archivo ignorado, excluido (`.git/info/exclude`) o sin commitear no puede hacer pasar un cambio, y un clon recién hecho no necesita `setup` previo.
   3. La evidencia de ese checkout limpio es la que queda registrada, y lanza un juez ciego nuevo.
 
   No existe `ws judge record`. `ws gate` es solo un diagnóstico.
@@ -156,7 +158,7 @@ Fuzzers:
         run: node ../../verify/fuzz.mjs
 ```
 
-`agent.implement` y `agent.judge` reciben el prompt por stdin (por defecto `claude -p ...`). En CI, `ws-loop.yml` corre ante un `repository_dispatch: release` de cualquier proyecto, a diario o a mano: el job `evaluate` exporta las aprobaciones (`ws loop --export`) y el job `publish` las publica y commitea iniciativas, evidencia y veredictos al meta-repo. Secretos: `ANTHROPIC_API_KEY`, `WS_READ_TOKEN` (lectura de los repos), `WS_REPOS_TOKEN` (escritura, solo el job `publish`), `WS_DISPATCH_TOKEN`. Con auto-merge desactivado, `ws publish` abre los PRs enlazados y un humano los mergea.
+`agent.implement` y `agent.judge` reciben el prompt por stdin (por defecto `claude -p ...`). En CI, `ws-loop.yml` corre ante un `repository_dispatch: release` de cualquier proyecto, a diario o a mano: el job `evaluate` exporta las aprobaciones (`ws loop --export`) y el job `publish` las publica y commitea iniciativas, evidencia y veredictos al meta-repo. Secretos: `ANTHROPIC_API_KEY`, `WS_READ_TOKEN` (lectura de los repos), `WS_REPOS_TOKEN` (escritura, solo el job `publish`), `WS_DISPATCH_TOKEN`. Con auto-merge desactivado, `ws publish` abre los PRs enlazados y un humano los mergea. Los repos de proyecto pueden avisar con `repository_dispatch: merged` al mergear un PR de ws, para que `ws publish --continue` avance el orden sin esperar al cron.
 
 ## Desarrollo
 

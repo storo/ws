@@ -166,20 +166,32 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "affected":
 		return cmdAffected(m, rest, stdout)
 	case "check":
+		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
+			return err
+		}
 		return cmdCheck(m, rest, stdout, stderr)
 	case "rule":
 		return cmdRule(m, rest, stdout)
 	case "initiative":
 		return cmdInitiative(m, rest, stdout)
 	case "verify":
+		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
+			return err
+		}
 		return cmdVerify(m, rest, stdout)
 	case "judge":
 		return cmdJudge(m, rest, stdin, stdout, stderr)
 	case "gate":
+		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
+			return err
+		}
 		return cmdGate(m, rest, stdout)
 	case "ship":
 		return cmdShip(m, rest, stdout)
 	case "fuzz":
+		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
+			return err
+		}
 		return cmdFuzz(m, rest, stdout)
 	case "loop":
 		return cmdLoop(m, rest, stdout)
