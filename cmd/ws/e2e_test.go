@@ -677,6 +677,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	// lib has neither runtime verification nor acceptance commands: PR without auto-merge.
 	// (First the earlier api PR "merges", so the dependent api verifies green on its base branch.)
 	e.git(api, "merge", "-q", "--ff-only", "ws/"+id)
+	e.git(api, "push", "-q", "origin", "main") // the merge happened on the remote
 	e.commitMeta("judged " + id2)
 	ghBefore, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	out = e.wsOK("ship", id2, "--auto-merge")

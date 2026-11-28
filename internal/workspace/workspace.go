@@ -88,8 +88,8 @@ func EnsureSetup(m *manifest.Manifest, only []string, out io.Writer) error {
 		// new lockfile, setup runs again instead of checking against stale dependencies.
 		h := sha256.New()
 		h.Write([]byte(p.Setup))
-		for _, lock := range lockfiles {
-			if b, err := os.ReadFile(filepath.Join(dir, lock)); err == nil {
+		for _, lock := range trackedLockfiles(dir) {
+			if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(lock))); err == nil {
 				h.Write([]byte("\x00" + lock + "\x00"))
 				h.Write(b)
 			}
@@ -251,4 +251,21 @@ func normRepo(repo string) string {
 		return "github:" + strings.ToLower(mm[1]+"/"+mm[2])
 	}
 	return strings.TrimSuffix(strings.TrimSuffix(repo, "/"), ".git")
+}
+
+// trackedLockfiles lists lockfiles anywhere in the checkout (web/package-lock.json too), sorted.
+func trackedLockfiles(dir string) []string {
+	known := map[string]bool{}
+	for _, l := range lockfiles {
+		known[l] = true
+	}
+	r := run.Git(run.Opts{Dir: dir}, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	var out []string
+	for _, f := range strings.Split(r.Stdout, "\x00") {
+		if f != "" && known[filepath.Base(f)] {
+			out = append(out, f)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

@@ -414,6 +414,10 @@ func Continue(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) (b
 	}
 	targets := targetsFromRecord(m, in)
 	state := func(t Target) string {
+		if u := in.PRs[t.Name]; t.Slug != "" && strings.Contains(u, "github.com/") && !strings.Contains(strings.ToLower(u), "github.com/"+strings.ToLower(t.Slug)+"/pull/") {
+			fmt.Fprintf(out, "! %s: el PR registrado %s no pertenece al repo %s\n", t.Name, u, t.Slug)
+			return "CLOSED"
+		}
 		r := gh(t, "pr", "view", in.PRs[t.Name], "--json", "state,headRefOid,baseRefName", "--jq", `.state + " " + .headRefOid + " " + .baseRefName`)
 		if !r.OK() {
 			fmt.Fprintf(out, "! %s: no se pudo leer el estado del PR %s (gh): %s\n", t.Name, in.PRs[t.Name], strings.TrimSpace(r.Output))
@@ -590,7 +594,8 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		if verr != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, verr))
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, verr)
-			reopenAfterFailedPublish(m, ap.Initiative, out)
+			// Authentication failed: ap.Initiative is attacker-controlled text, so nothing in the
+			// meta-repo is touched on its account.
 			continue
 		}
 		merge := autoMerge
@@ -603,14 +608,15 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 				err := fmt.Errorf("el registro de la iniciativa no coincide con el firmado en la aprobación")
 				failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
 				fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
-				reopenAfterFailedPublish(m, ap.Initiative, out)
 				continue
 			}
 		}
 		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, signed, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
-			reopenAfterFailedPublish(m, ap.Initiative, out)
+			if signed { // only an authenticated approval may change the committed record
+				reopenAfterFailedPublish(m, ap.Initiative, out)
+			}
 			continue
 		}
 		published++

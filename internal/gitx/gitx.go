@@ -301,3 +301,9 @@ func SameRef(dir, a, b string) bool {
 	y, err2 := git(dir, "rev-parse", b)
 	return err1 == nil && err2 == nil && strings.TrimSpace(x) == strings.TrimSpace(y)
 }
+
+// IsAncestor reports whether a is an ancestor of (or equal to) b.
+func IsAncestor(dir, a, b string) bool {
+	_, err := git(dir, "merge-base", "--is-ancestor", a, b)
+	return err == nil
+}

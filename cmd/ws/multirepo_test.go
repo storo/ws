@@ -682,7 +682,7 @@ func TestPublishRefusesStrippedSignature(t *testing.T) {
 
 // A failed publish (base moved) returns the initiative to in-progress so it is evaluated again.
 func TestFailedPublishReopensTheInitiative(t *testing.T) {
-	t.Setenv("WS_APPROVAL_KEY", "")
+	t.Setenv("WS_APPROVAL_KEY", "k-fp")
 	e, id := crossEnv(t)
 	libRemote := filepath.Join(e.remote, "lib.git")
 	exp := filepath.Join(e.root, "approved")
@@ -888,4 +888,67 @@ func TestOriginMustMatchTheDeclaredRepo(t *testing.T) {
 	e.git(lib, "remote", "set-url", "origin", "git@github.com:someone-else/lib.git")
 	contains(t, e.wsFail("sync", "lib"), "no es el repo declarado")
 	contains(t, e.wsFail("ship", id, "--dry-run"), "no es el repo declarado")
+}
+
+// An artifact that fails authentication leaves the meta-repo exactly as it was: its initiative
+// name is attacker-controlled text.
+func TestAuthFailureLeavesMetaRepoUntouched(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-auth")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	m, _ := manifest.Load(e.dir)
+	before, _ := initiative.Load(m, id)
+	statusBefore := before.Status
+	headBefore := e.git(e.dir, "rev-parse", "HEAD")
+	dirtyBefore := e.git(e.dir, "status", "--porcelain")
+	for name, breakIt := range map[string]func(){
+		"stripped sig": func() { must(t, os.Remove(filepath.Join(exp, id, "approval.sig"))) },
+		"bad record": func() {
+			must(t, os.WriteFile(filepath.Join(exp, id, "initiative", "requirement.md"), []byte("# otro\n"), 0o644))
+		},
+	} {
+		e.wsOK("ship", id, "--export", exp) // fresh artifact each time
+		breakIt()
+		e.wsFail("publish", exp)
+		m, _ = manifest.Load(e.dir)
+		in, _ := initiative.Load(m, id)
+		if in.Status != statusBefore || e.git(e.dir, "rev-parse", "HEAD") != headBefore || e.git(e.dir, "status", "--porcelain") != dirtyBefore {
+			t.Fatalf("%s: the meta-repo changed after an authentication failure (status %s -> %s)", name, statusBefore, in.Status)
+		}
+	}
+}
+
+// A local ship refuses a branch built on a base that moved on the remote.
+func TestShipRefusesStaleBaseOfOwnProject(t *testing.T) {
+	e, id := crossEnv(t)
+	libRemote := filepath.Join(e.remote, "lib.git")
+	other := filepath.Join(e.root, "other")
+	e.git(e.root, "clone", "-q", libRemote, other)
+	must(t, os.WriteFile(filepath.Join(other, "NEW"), []byte("x"), 0o644))
+	e.git(other, "add", "-A")
+	e.git(other, "commit", "-qm", "base moved")
+	e.git(other, "push", "-q", "origin", "main")
+	contains(t, e.wsFail("ship", id, "--dry-run"), "avanzó en el remoto")
+}
+
+// A lockfile in a subdirectory also triggers a reinstall.
+func TestNestedLockfileTriggersSetup(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n", "web/package-lock.json": "{}\n"})
+	e.wsOK("init", ".", "--name", "nl")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    setup: echo ran >> SETUP_COUNT")
+	e.commitMeta("setup")
+	e.wsOK("sync")
+	lib := filepath.Join(e.dir, "projects", "lib")
+	count := func() int {
+		b, _ := os.ReadFile(filepath.Join(lib, "SETUP_COUNT"))
+		return strings.Count(string(b), "ran")
+	}
+	must(t, os.WriteFile(filepath.Join(lib, "web", "package-lock.json"), []byte(`{"v":3}`), 0o644))
+	e.wsOK("check")
+	if count() != 2 {
+		t.Fatalf("a nested lockfile change must rerun setup, ran %d", count())
+	}
 }

@@ -103,6 +103,18 @@ func Structural(m *manifest.Manifest, in *initiative.Initiative) []string {
 		if msg := originProblem(name, p.Repo, dir); msg != "" {
 			add("%s", msg)
 		}
+		// Fresh remote base for every project of the scope: a verified green must belong to the
+		// state that will actually be merged, not to a stale local view.
+		if err := gitx.Fetch(dir); err != nil {
+			add("%s: no se pudo actualizar desde origin: %v", name, err)
+		} else if ref := "origin/" + p.Branch; gitx.RefExists(dir, ref) {
+			if own[name] && !gitx.IsAncestor(dir, ref, "HEAD") {
+				add("%s: %s avanzó en el remoto y la rama de la iniciativa no lo incluye: rebasea/mergea %s antes de ship", name, ref, p.Branch)
+			}
+			if !own[name] && !gitx.SameRef(dir, "HEAD", ref) {
+				add("%s (dependiente): está atrasado o distinto de %s: corre ws sync", name, ref)
+			}
+		}
 		br, err := gitx.CurrentBranch(dir)
 		if err != nil {
 			add("%s: %v", name, err)
