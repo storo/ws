@@ -153,3 +153,16 @@ func TestAppendProjectPreservesCommentsAndValidates(t *testing.T) {
 		t.Error("temp file left behind")
 	}
 }
+
+func TestIsFindingRequiresLineAnchoredMarker(t *testing.T) {
+	f := Fuzz{}
+	if f.IsFinding(1, "SyntaxError: if(1){ console.log(\"WS_FINDING: bad\") \n at foo") {
+		t.Fatal("a marker quoted inside a stack trace is not a finding")
+	}
+	if !f.IsFinding(1, "noise\nWS_FINDING: real\n") {
+		t.Fatal("a marker at the start of a line is a finding")
+	}
+	if !f.IsFinding(1, "WS_FINDING: real\r\n") {
+		t.Fatal("CRLF must work")
+	}
+}

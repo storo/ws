@@ -136,7 +136,9 @@ jobs:
           flag=""
           # Auto-merge es opt-in: input de workflow_dispatch o variable de repo WS_AUTO_MERGE=true.
           if [ "${{ inputs.auto_merge }}" = "true" ] || [ "${{ vars.WS_AUTO_MERGE }}" = "true" ]; then flag="--auto-merge"; fi
-          if [ -n "$flag" ] && [ -z "$WS_APPROVAL_KEY" ]; then echo "auto-merge exige el secreto WS_APPROVAL_KEY (aprobaciones firmadas)"; exit 1; fi
+          # Las aprobaciones llegan en un artefacto producido junto a código de proyectos: sin la
+          # clave no hay forma de autenticarlas, así que este job no publica.
+          if [ -z "$WS_APPROVAL_KEY" ]; then echo "falta el secreto WS_APPROVAL_KEY: no se publican aprobaciones sin firmar"; exit 1; fi
           if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved" $flag; fi
       - name: Avanzar el orden de merge
         if: always()

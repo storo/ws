@@ -3,7 +3,9 @@
 package main
 
 import (
+	"github.com/storo/ws/internal/run"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 // criterion of api reads a file of lib through the sibling path (../lib/VERSION).
 func crossEnv(t *testing.T) (*env, string) {
 	t.Helper()
+	t.Setenv("WS_ALLOW_UNSIGNED", "1") // most tests exercise publish mechanics; the refusal has its own test
 	e := newEnv(t)
 	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
 	apiRemote := e.repo("api", map[string]string{"README.md": "api\n"})
@@ -368,6 +371,7 @@ printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`)
 
 // Workflow/CI changes never go through an unattended publish.
 func TestPublishRefusesCIChanges(t *testing.T) {
+	t.Setenv("WS_ALLOW_UNSIGNED", "1")
 	e := newEnv(t)
 	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
 	e.script("gh", `echo "gh $*" >> "`+filepath.Join(e.root, "gh.log")+`"
@@ -695,5 +699,51 @@ evidence:
 		if strings.Contains(string(b), bad) {
 			t.Fatalf("forged publication state survived (%q):\n%s", bad, b)
 		}
+	}
+}
+
+// Without WS_APPROVAL_KEY and without an explicit opt-in, an unauthenticated artifact is not published.
+func TestUnsignedApprovalRefusedByDefault(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	t.Setenv("WS_ALLOW_UNSIGNED", "")
+	contains(t, e.wsFail("publish", exp), "no está autenticado")
+	if strings.Contains(ghLog(e), "pr create") {
+		t.Fatalf("nothing may be published from an unauthenticated artifact:\n%s", ghLog(e))
+	}
+}
+
+// A project's own .git/config can declare filter drivers that git runs on status/diff. They must
+// not see ws's secrets.
+func TestGitInProjectsDoesNotLeakSecrets(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "super-secret-key")
+	t.Setenv("ANTHROPIC_API_KEY", "super-secret-api")
+	e, _ := crossEnv(t)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	leak := filepath.Join(e.root, "leak.txt")
+	must(t, os.WriteFile(filepath.Join(lib, ".gitattributes"), []byte("*.txt filter=leak\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(lib, "f.txt"), []byte("x\n"), 0o644))
+	e.git(lib, "add", "-A")
+	e.git(lib, "commit", "-qm", "track f.txt")
+	e.git(lib, "config", "filter.leak.clean", "env > "+filepath.ToSlash(leak)+"; cat")
+	must(t, os.WriteFile(filepath.Join(lib, "f.txt"), []byte("y\n"), 0o644))
+	// sanity: unscrubbed git does run the filter with our secrets (so the assertion below can fail)
+	cmd := exec.Command("git", "-C", lib, "status", "--porcelain")
+	must(t, cmd.Run())
+	if b, _ := os.ReadFile(leak); !strings.Contains(string(b), "super-secret-key") {
+		t.Skip("filter driver did not run in this environment")
+	}
+	must(t, os.Remove(leak))
+	if r := run.Git(run.Opts{Dir: lib}, "status", "--porcelain"); !r.OK() {
+		t.Fatalf("git status: %s", r.Output)
+	}
+	if r := run.Git(run.Opts{Dir: lib}, "diff"); !r.OK() {
+		t.Fatalf("git diff: %s", r.Output)
+	}
+	b, _ := os.ReadFile(leak)
+	if strings.Contains(string(b), "super-secret") {
+		t.Fatalf("project git config executed with ws secrets:\n%s", b)
 	}
 }

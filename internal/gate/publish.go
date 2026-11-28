@@ -47,7 +47,10 @@ func verifyApproval(apDir string, raw []byte) (bool, error) {
 			// signature is a stripped one, not a configuration choice.
 			return false, fmt.Errorf("falta approval.sig y este job exige aprobaciones firmadas (%s está definido)", ApprovalKeyEnv)
 		}
-		return false, nil
+		if os.Getenv(AllowUnsignedEnv) == "1" {
+			return false, nil
+		}
+		return false, fmt.Errorf("aprobación sin firmar y %s no está definido: el artefacto no está autenticado (define el secreto, o %s=1 para aceptarlo sin auto-merge)", ApprovalKeyEnv, AllowUnsignedEnv)
 	}
 	if err != nil {
 		return false, err
@@ -63,6 +66,9 @@ func verifyApproval(apDir string, raw []byte) (bool, error) {
 }
 
 // Merge states per project PR.
+// AllowUnsignedEnv opts in to publishing unsigned approvals (PRs are then opened without auto-merge).
+const AllowUnsignedEnv = "WS_ALLOW_UNSIGNED"
+
 const (
 	MergeAuto    = "auto"    // auto-merge enabled, bound to the approved SHA
 	MergeWaiting = "waiting" // auto-merge waits until the PRs it depends on are merged

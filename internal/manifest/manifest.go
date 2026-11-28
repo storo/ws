@@ -124,7 +124,15 @@ func (f Fuzz) IsFinding(code int, output string) bool {
 			listed = true
 		}
 	}
-	declared := strings.Contains(output, "WS_FINDING:")
+	// Anchored at the start of a line: a crash that quotes the fuzzer's own source (a syntax error
+	// echoing a `console.log("WS_FINDING: ...")` line) is a broken fuzzer, not a finding.
+	declared := false
+	for _, line := range strings.Split(output, "\n") {
+		if strings.HasPrefix(strings.TrimRight(line, "\r"), "WS_FINDING:") {
+			declared = true
+			break
+		}
+	}
 	if f.Server {
 		return declared && (code == 1 || listed)
 	}

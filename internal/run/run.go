@@ -35,8 +35,10 @@ type Opts struct {
 	// AgentEnv strips credentials and the parent agent session from the inherited
 	// environment (see AgentEnviron). Every coding-agent process ws launches uses it.
 	AgentEnv bool
-	Stdin    io.Reader
-	Timeout  time.Duration
+	// EnvFilter, if set, filters the inherited environment before Env is applied.
+	EnvFilter func([]string) []string
+	Stdin     io.Reader
+	Timeout   time.Duration
 	// Tee, if set, also receives combined output while the command runs.
 	Tee io.Writer
 }
@@ -67,8 +69,57 @@ func Shell(line string, o Opts) Result {
 // planted in a repo's .git must never execute inside ws, which may hold credentials.
 var noHooks = []string{"-c", "core.hooksPath=" + filepath.Join(os.TempDir(), "ws-no-git-hooks"), "-c", "core.fsmonitor=false"}
 
-// Git runs git with repository hooks disabled.
+// gitNetwork are the subcommands that talk to a remote and so need the git auth configuration.
+var gitNetwork = map[string]bool{"fetch": true, "push": true, "clone": true, "ls-remote": true}
+
+// gitSecret are credentials git itself never needs. Repository config of an untrusted project
+// (filter.*.clean/smudge, diff.external, core.sshCommand, credential.helper) can execute commands
+// inside any git call ws makes there, so those commands must not inherit the approval key or the
+// model API keys.
+var gitSecret = regexp.MustCompile(`(?i)(APPROVAL_KEY|API_KEY|SECRET|PASSWORD|^ANTHROPIC_|^CLAUDE_CODE_OAUTH_TOKEN$|^CLAUDECODE$)`)
+
+// gitLocalEnviron is for commands that do not touch a remote: no credentials at all.
+func gitLocalEnviron(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !agentDrop.MatchString(k) && !gitSecret.MatchString(k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// gitNetworkEnviron keeps the git auth configuration (GIT_CONFIG_*, GH_TOKEN) but not the secrets
+// git never needs.
+func gitNetworkEnviron(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if !gitSecret.MatchString(k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// Git runs git with repository hooks and external diff drivers disabled, and with the
+// environment reduced to what the subcommand needs.
 func Git(o Opts, args ...string) Result {
+	sub := ""
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			sub = a
+			break
+		}
+	}
+	if o.EnvFilter == nil && !o.AgentEnv {
+		if gitNetwork[sub] {
+			o.EnvFilter = gitNetworkEnviron
+		} else {
+			o.EnvFilter = gitLocalEnviron
+		}
+	}
 	return Exec(o, "git", append(append([]string{}, noHooks...), args...)...)
 }
 
@@ -89,6 +140,8 @@ func execute(ctx context.Context, cmd *exec.Cmd, line string, o Opts) Result {
 	cmd.Dir = o.Dir
 	if o.AgentEnv {
 		cmd.Env = mergeInto(AgentEnviron(os.Environ()), o.Env)
+	} else if o.EnvFilter != nil {
+		cmd.Env = mergeInto(o.EnvFilter(os.Environ()), o.Env)
 	} else {
 		cmd.Env = MergeEnv(o.Env)
 	}
