@@ -100,6 +100,9 @@ type Approval struct {
 	// Record is the digest of the exported initiative record: the signature of approval.json
 	// therefore authenticates the record that travels next to it.
 	Record string `json:"record,omitempty"`
+	// Spec is the RequirementHash (requirement + acceptance commands) the verdicts were given for.
+	// Publish refuses to ship if the committed specification no longer matches it.
+	Spec string `json:"spec,omitempty"`
 }
 
 func slugOf(repo string) string {
@@ -585,7 +588,11 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 	if err != nil {
 		return err
 	}
-	ap := Approval{Initiative: in.ID, Title: in.Title, AutoMerge: autoMerge, Approved: time.Now().UTC(), Targets: targets, Record: digest}
+	specHash, err := in.RequirementHash()
+	if err != nil {
+		return err
+	}
+	ap := Approval{Initiative: in.ID, Title: in.Title, AutoMerge: autoMerge, Approved: time.Now().UTC(), Targets: targets, Record: digest, Spec: specHash}
 	b, _ := json.MarshalIndent(ap, "", "  ")
 	if err := os.WriteFile(filepath.Join(dst, "approval.json"), b, 0o644); err != nil {
 		return err
@@ -688,6 +695,17 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 		prev, perr := initiative.Load(m, ap.Initiative)
 		if perr != nil {
 			return fmt.Errorf("la iniciativa %s no está commiteada en el meta-repo: una aprobación no puede crearla (un humano la crea, o mergea el PR de propuesta): %w", ap.Initiative, perr)
+		}
+		// What a human decided in the meta-repo while evaluate ran wins over the artifact.
+		if prev.Status == initiative.StatusNeedsHuman || prev.Status == initiative.StatusShipped {
+			return fmt.Errorf("la iniciativa está en %s en el meta-repo: un humano debe reabrirla antes de publicar", prev.Status)
+		}
+		cur, herr := prev.RequirementHash()
+		if herr != nil {
+			return herr
+		}
+		if ap.Spec == "" || ap.Spec != cur {
+			return fmt.Errorf("la especificación commiteada (requerimiento o criterios de aceptación) cambió desde que se evaluó: los veredictos no corresponden a ella; hay que volver a evaluar")
 		}
 		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), prev); err != nil {
 			return err
@@ -819,42 +837,6 @@ func contains(xs []string, x string) bool {
 
 var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,100}$`)
 
-// copyRecord copies only what an initiative record legitimately holds (spec, requirement,
-// verdicts, evidence) from an artifact produced by a job that ran agents and project code.
-// Regular files only; the requirement of an initiative already in the meta-repo cannot change.
-func copyRecord(src, dst string) error {
-	if _, err := os.Stat(dst); err == nil {
-		old, e1 := os.ReadFile(filepath.Join(dst, "requirement.md"))
-		neu, e2 := os.ReadFile(filepath.Join(src, "requirement.md"))
-		if e1 == nil && (e2 != nil || string(old) != string(neu)) {
-			return fmt.Errorf("el requerimiento de %s ya existe en el meta-repo y la aprobación lo cambia", filepath.Base(dst))
-		}
-	}
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		if rel == "." {
-			return nil
-		}
-		top := strings.Split(filepath.ToSlash(rel), "/")[0]
-		if top != "initiative.yaml" && top != "requirement.md" && top != "verdicts" && top != "evidence" {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		return copyFile(p, filepath.Join(dst, rel))
-	})
-}
-
 // ExportRecords copies every initiative record to dir/_initiatives for the publish job.
 func ExportRecords(m *manifest.Manifest, dir string) error {
 	src := initiative.Root(m)
@@ -877,6 +859,7 @@ func ExportRecords(m *manifest.Manifest, dir string) error {
 	if sig, ok := signApproval([]byte(digest)); ok {
 		return os.WriteFile(sigPath, []byte(sig), 0o644)
 	}
+	fmt.Fprintf(os.Stderr, "• %s no está definido: _initiatives sale sin firmar y ws publish no importará sus registros\n", ApprovalKeyEnv)
 	return nil
 }
 
@@ -1007,33 +990,6 @@ func reopenAfterFailedPublish(m *manifest.Manifest, id string, out io.Writer) {
 	fmt.Fprintf(out, "• %s: la publicación falló; la iniciativa vuelve a in-progress y el loop la evaluará de nuevo\n", id)
 }
 
-// resetPublicationState overwrites the publication fields of an imported record with the ones the
-// meta-repo already had (none for a new initiative).
-func resetPublicationState(m *manifest.Manifest, id string, prev *initiative.Initiative) error {
-	in, err := initiative.Load(m, id)
-	if err != nil {
-		return fmt.Errorf("registro importado inválido: %w", err)
-	}
-	in.PRs, in.SHAs, in.Merge, in.Evidence = nil, nil, nil, nil
-	in.Deps, in.Bases, in.Slugs = nil, nil, nil
-	prevShipped := false
-	if prev != nil {
-		in.PRs, in.SHAs, in.Merge, in.Evidence = prev.PRs, prev.SHAs, prev.Merge, prev.Evidence
-		in.Deps, in.Bases, in.Slugs = prev.Deps, prev.Bases, prev.Slugs
-		prevShipped = prev.Status == initiative.StatusShipped
-	}
-	if in.Status == initiative.StatusShipped && !prevShipped {
-		in.Status = initiative.StatusInProgress
-		if prev != nil {
-			in.Status = prev.Status
-		}
-	}
-	if prevShipped {
-		in.Status = prev.Status
-	}
-	return in.Save()
-}
-
 // artifactStatuses are the states the evaluate job may report for an initiative that already
 // exists. Never "shipped" (only the publish job decides that) and never an exit from
 // needs-human (only a human reopens).
@@ -1058,7 +1014,8 @@ func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Init
 	}
 	art, err := initiative.LoadAt(m, recDir, prev.ID)
 	if err != nil {
-		return nil // an unreadable record carries no state worth taking
+		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto es ilegible, se ignora su estado: %v\n", prev.ID, err)
+		return nil
 	}
 	if prev.Status == initiative.StatusShipped || prev.Status == initiative.StatusNeedsHuman {
 		return nil

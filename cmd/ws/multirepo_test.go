@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -1191,4 +1192,51 @@ func TestSignedApprovalRecordCannotRewriteOrCreateSpecs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.dir, "initiatives", id)); err == nil {
 		t.Fatal("an approval created an initiative in the meta-repo")
 	}
+}
+
+// A fresh checkout (projects not cloned yet) is fuzzed too: the list is built after the sync.
+func TestLoopFuzzesProjectsClonedByTheLoopItself(t *testing.T) {
+	e := newEnv(t)
+	good := e.repo("good", map[string]string{"README.md": "g\n"})
+	e.wsOK("init", ".", "--name", "fc")
+	e.wsOK("project", "add", "good", "--repo", good)
+	e.editManifest("    repo: "+good, "    repo: "+good+"\n    fuzz:\n      - name: f\n        run: touch RAN")
+	e.setLine("implement:", "implement: true")
+	e.setLine("judge:", "judge: true")
+	e.commitMeta("fuzz")
+	must(t, os.RemoveAll(filepath.Join(e.dir, "projects", "good")))
+	_, out := e.ws("", "loop")
+	if _, err := os.Stat(filepath.Join(e.dir, "projects", "good", "RAN")); err != nil {
+		t.Fatalf("the loop cloned the project but did not fuzz it: %v\n%s", err, out)
+	}
+}
+
+// What a human decided in the meta-repo while evaluate ran wins over the signed approval.
+func TestPublishRefusesWhatAHumanMovedOrChangedAfterEvaluate(t *testing.T) {
+	const key = "k-human"
+	t.Setenv("WS_APPROVAL_KEY", key)
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	yamlPath := filepath.Join(e.dir, "initiatives", id, "initiative.yaml")
+	orig, err := os.ReadFile(yamlPath)
+	must(t, err)
+
+	// 1. a human moved it to needs-human
+	moved := regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(orig), "status: needs-human")
+	must(t, os.WriteFile(yamlPath, []byte(moved), 0o644))
+	contains(t, e.wsFail("publish", exp), "needs-human")
+	after, _ := os.ReadFile(yamlPath)
+	if strings.Contains(string(after), "status: shipped") {
+		t.Fatalf("publish overwrote a human's needs-human:\n%s", after)
+	}
+
+	// 2. a human edited the acceptance commands after the evaluation
+	changed := strings.Replace(string(orig), "run: test -f VERSION", "run: test -f OTHER", 1)
+	if changed == string(orig) {
+		t.Fatal("test setup: nothing to change")
+	}
+	must(t, os.WriteFile(yamlPath, []byte(changed), 0o644))
+	contains(t, e.wsFail("publish", exp), "cambió desde que se evaluó")
 }

@@ -46,11 +46,12 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 	if strings.TrimSpace(m.Agent.Implement) == "" || strings.TrimSpace(m.Agent.Judge) == "" {
 		return nil, errors.New("ws.yaml: agent.implement y agent.judge son obligatorios para `ws loop`")
 	}
-	var fuzzNames []string
-	if !o.NoFuzz {
-		// Fuzz the released state: projects go back to their base branch (clean) before syncing.
-		// A project that cannot be put there (local changes, failed checkout) is skipped with a
-		// warning: it must not stop the other fuzzers or the initiatives.
+	// Fuzz the released state: projects go back to their base branch (clean) before syncing, and
+	// the list is rebuilt after the sync so that projects cloned by it (a fresh CI checkout)
+	// are fuzzed too. A project that cannot be put on its base branch (local changes, failed
+	// checkout) is skipped with a warning: it must not stop the other fuzzers or the initiatives.
+	fuzzTargets := func(announce bool) []string {
+		var names []string
 		for _, name := range m.Names() {
 			p, _ := m.Project(name)
 			dir := m.Dir(p)
@@ -58,18 +59,28 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 				continue
 			}
 			if dirty, err := gitx.Dirty(dir); err != nil {
-				fmt.Fprintf(out, "! %s: se omite su fuzz, no se pudo leer el estado git: %v\n", name, err)
+				if announce {
+					fmt.Fprintf(out, "! %s: se omite su fuzz, no se pudo leer el estado git: %v\n", name, err)
+				}
 				continue
 			} else if dirty {
-				fmt.Fprintf(out, "! %s: se omite su fuzz, tiene cambios locales (el fuzz post-release corre sobre la rama base limpia)\n", name)
+				if announce {
+					fmt.Fprintf(out, "! %s: se omite su fuzz, tiene cambios locales (el fuzz post-release corre sobre la rama base limpia)\n", name)
+				}
 				continue
 			}
 			if err := gitx.CheckoutBranch(dir, p.Branch, p.Branch); err != nil {
-				fmt.Fprintf(out, "! %s: se omite su fuzz: %v\n", name, err)
+				if announce {
+					fmt.Fprintf(out, "! %s: se omite su fuzz: %v\n", name, err)
+				}
 				continue
 			}
-			fuzzNames = append(fuzzNames, name)
+			names = append(names, name)
 		}
+		return names
+	}
+	if !o.NoFuzz {
+		fuzzTargets(false) // put already-cloned projects on their base branch before syncing
 	}
 	if !o.NoSync {
 		// A project that cannot be synced must not stop the others: an initiative that needs it
@@ -77,6 +88,10 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 		if err := workspace.Sync(m, nil, out); err != nil {
 			fmt.Fprintf(out, "! sync con errores (el loop continúa; cada iniciativa se valida con lo que usa): %v\n", err)
 		}
+	}
+	var fuzzNames []string
+	if !o.NoFuzz {
+		fuzzNames = fuzzTargets(true)
 	}
 	var fuzzErr error
 	if !o.NoFuzz && len(fuzzNames) > 0 {

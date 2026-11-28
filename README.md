@@ -169,3 +169,9 @@ Fuzzers:
 go test ./...            # unit + e2e con repos git reales, agentes y gh simulados
 go test -race ./...
 ```
+
+### Notas de la ronda 2 del ciclo 7
+
+- `ws publish` rechaza una aprobación firmada si un humano movió la iniciativa a `needs-human`/`shipped` en el meta-repo, o si su especificación (requerimiento + criterios de aceptación) ya no coincide con el hash que se evaluó (`Approval.Spec`).
+- El fuzz del loop se calcula después del sync: un checkout fresco también corre los fuzzers.
+- El filtro de entorno del código del proyecto sigue siendo una lista de nombres denegados (ahora incluye `*_PAT`, `*_JWT`, `AUTH`, `COOKIE`, `*_KEY`), no una allow-list: un secreto con un nombre inusual puede llegar al código del proyecto. Mitigación fuerte: no exponer secretos al job `evaluate`.
