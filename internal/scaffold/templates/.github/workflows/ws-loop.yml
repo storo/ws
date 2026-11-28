@@ -1,13 +1,19 @@
 # Outer loop: después de cada release de un proyecto (repository_dispatch "release"),
-# a diario o a mano: fuzzing → iniciativas → implementador → juez ciego → ship → PR con auto-merge.
+# a diario o a mano: fuzzing → iniciativas → implementador → juez ciego → aprobación.
 #
 # En cada repo de proyecto, al publicar un release, avisa a este workspace:
 #   - run: gh api repos/<owner>/<workspace>/dispatches -f event_type=release -f client_payload[project]=<name>
 #     env: { GH_TOKEN: ${{ secrets.WS_DISPATCH_TOKEN }} }
 #
-# Separación de credenciales: el token con permiso de push/merge (WS_REPOS_TOKEN) solo llega al
-# proceso `ws` por variables de entorno (GH_TOKEN y GIT_CONFIG_*). Nunca se escribe en un
-# gitconfig ni en .git/config, y ws lo quita del entorno de los agentes (claude -p) que lanza.
+# Separación de privilegios en DOS jobs:
+#   evaluate  Corre agentes y código de los proyectos (checks, verify, fuzz). Solo tiene
+#             WS_READ_TOKEN (lectura de los repos). No puede pushear ni mergear. Su único
+#             resultado son los SHAs aprobados + bundles + registros, como artefacto.
+#   publish   Tiene WS_REPOS_TOKEN (push/PR/merge). No ejecuta agentes, ni node, ni código de
+#             ningún proyecto: solo `ws publish`, que empuja exactamente los SHAs aprobados
+#             y abre los PRs. El CI propio de cada repo (checks requeridos en la protección de
+#             rama) decide el merge.
+# Así el código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
 name: ws loop
 
 on:
@@ -18,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       auto_merge:
-        description: Activar auto-merge de los PRs que pasen el gate
+        description: Activar auto-merge de los PRs aprobados (en orden de dependencias)
         type: boolean
         default: true
 
@@ -30,11 +36,11 @@ env:
   WS_MODULE: github.com/storo/ws/cmd/ws@latest
 
 jobs:
-  loop:
+  evaluate:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,10 +60,55 @@ jobs:
         run: |
           git config --global user.name "ws-bot"
           git config --global user.email "ws-bot@users.noreply.github.com"
-      - name: Outer loop
+      - name: Outer loop (evaluar y exportar; sin permiso de escritura)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Push y PRs en los repos de proyecto y en este meta-repo. Solo visible para ws.
+          # Solo lectura de los repos de los proyectos.
+          GH_TOKEN: ${{ secrets.WS_READ_TOKEN }}
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_READ_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: git@github.com:
+          GIT_CONFIG_KEY_1: url.https://x-access-token:${{ secrets.WS_READ_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_1: https://github.com/
+        run: |
+          flag=""
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
+          ws loop $flag --export "$RUNNER_TEMP/approved"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ws-approved
+          path: ${{ runner.temp }}/approved
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: evaluate
+    if: always() && needs.evaluate.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Sin agentes, sin node, sin código de proyectos: solo el binario ws y las aprobaciones.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: go install "$WS_MODULE"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ws-approved
+          path: ${{ runner.temp }}/approved
+        continue-on-error: true
+      - name: Identidad git
+        run: |
+          git config --global user.name "ws-bot"
+          git config --global user.email "ws-bot@users.noreply.github.com"
+      - name: Publicar SHAs aprobados y avanzar el orden de merge
+        env:
           GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
           GIT_CONFIG_COUNT: "2"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
@@ -65,16 +116,14 @@ jobs:
           GIT_CONFIG_KEY_1: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_1: https://github.com/
         run: |
-          flag=""
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
-          ws loop $flag
+          if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved"; fi
+          ws publish --continue
       - name: Guardar iniciativas, evidencia y veredictos
-        if: always()
         env:
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: https://github.com/
         run: |
           git add initiatives
-          git diff --cached --quiet || git commit -m "ws loop: iniciativas y evidencia (${{ github.run_id }})"
+          git diff --cached --quiet || git commit -m "ws publish: estado de iniciativas (${{ github.run_id }})"
           git push

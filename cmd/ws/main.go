@@ -74,11 +74,15 @@ Juez ciego, gate y ship
   judge run <id>                     packet → agent.judge (WS_ROLE=judge) → record
   judge status <id>
   gate <id>                          ¿se puede mergear? (checks, evidencia, PASS)
-  ship <id> [--auto-merge] [--dry-run]  (humano) re-verifica, juez nuevo, publica evidencia, abre PRs
+  ship <id> [--auto-merge] [--dry-run] [--export DIR]
+                                     (humano) fija SHAs, verifica un checkout limpio del alcance,
+                                     juez nuevo; publica esos SHAs o exporta la aprobación
+  publish <dir>                      (job aislado con token) pushea SHAs aprobados y abre PRs
+  publish --continue                 activa auto-merge de PRs cuyas dependencias ya se mergearon
 
 Outer loop
   fuzz [proyectos...]                fuzzing; cada falla nueva abre una iniciativa auto
-  loop [--auto-merge] [--no-sync] [--no-fuzz] [--dry-run-ship] [--initiative ID]
+  loop [--auto-merge] [--export DIR] [--no-sync] [--no-fuzz] [--dry-run-ship] [--initiative ID]
 
 Claude Code
   hook pre-tool | post-edit | stop   (configurados en .claude/settings.json)
@@ -87,6 +91,7 @@ Claude Code
 `
 
 func main() {
+	run.HardenProcess()
 	os.Exit(runMain(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
@@ -126,7 +131,7 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return cmdDoctor(stdout)
 	}
 	switch {
-	case cmd == "ship" || cmd == "loop":
+	case cmd == "ship" || cmd == "loop" || cmd == "publish":
 		if err := refuseInAgent(cmd); err != nil {
 			return err
 		}
@@ -177,6 +182,8 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return cmdFuzz(m, rest, stdout)
 	case "loop":
 		return cmdLoop(m, rest, stdout)
+	case "publish":
+		return cmdPublish(m, rest, stdout)
 	}
 	return usagef("comando desconocido %q", cmd)
 }
@@ -866,6 +873,7 @@ func cmdShip(m *manifest.Manifest, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("ship", flag.ContinueOnError)
 	auto := fs.Bool("auto-merge", false, "")
 	dry := fs.Bool("dry-run", false, "")
+	export := fs.String("export", "", "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -874,8 +882,27 @@ func cmdShip(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return gate.Ship(m, in, gate.ShipOptions{AutoMerge: *auto, DryRun: *dry, JudgeCommand: m.Agent.Judge,
+	return gate.Ship(m, in, gate.ShipOptions{AutoMerge: *auto, DryRun: *dry, ExportDir: *export, JudgeCommand: m.Agent.Judge,
 		JudgeTimeout: run.ParseTimeout(m.Agent.Timeout, 45*time.Minute)}, out)
+}
+
+func cmdPublish(m *manifest.Manifest, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
+	cont := fs.Bool("continue", false, "")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if *cont {
+		if len(pos) > 0 {
+			return usagef("uso: ws publish --continue")
+		}
+		return gate.ContinueAll(m, out)
+	}
+	if len(pos) != 1 {
+		return usagef("uso: ws publish <dir de aprobaciones> | ws publish --continue")
+	}
+	return gate.Publish(m, pos[0], out)
 }
 
 func cmdFuzz(m *manifest.Manifest, args []string, out io.Writer) error {
@@ -898,6 +925,7 @@ func cmdLoop(m *manifest.Manifest, args []string, out io.Writer) error {
 	noSync := fs.Bool("no-sync", false, "")
 	noFuzz := fs.Bool("no-fuzz", false, "")
 	dry := fs.Bool("dry-run-ship", false, "")
+	export := fs.String("export", "", "")
 	var only multi
 	fs.Var(&only, "initiative", "")
 	pos, err := parse(fs, args)
@@ -907,7 +935,7 @@ func cmdLoop(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(pos) > 0 {
 		return usagef("loop no recibe argumentos posicionales")
 	}
-	outcomes, err := loop.Run(m, loop.Options{NoSync: *noSync, NoFuzz: *noFuzz, AutoMerge: *auto, DryRunShip: *dry, Only: only}, out)
+	outcomes, err := loop.Run(m, loop.Options{NoSync: *noSync, NoFuzz: *noFuzz, AutoMerge: *auto, DryRunShip: *dry, ExportDir: *export, Only: only}, out)
 	if err != nil {
 		return err
 	}

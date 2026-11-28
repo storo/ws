@@ -80,7 +80,7 @@ var segmentSplit = regexp.MustCompile(`&&|\|\||[;|\n]`)
 
 // privileged ws subcommands that certify or ship work: only a human or CI runs them.
 var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"])ws(\.exe)?([\s)'"]|$)`)
-var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record|initiative\s+(lock|reopen)\b`)
+var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record|initiative\s+(lock|reopen)\b|initiative\s+new\b[^|;&]*--auto\b|\bpublish\b|(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|(CLAUDECODE|WS_ROLE)=\s`)
 
 // gitWriteRe are git operations that create or move commits. Agents never run them: project
 // work is committed with `ws initiative commit`, and only a human commits the meta-repo.
@@ -154,6 +154,35 @@ func workspaceRel(m *manifest.Manifest, cwd, token string) (rel string, inWorksp
 // touchesProtected reports a Bash segment that mutates a protected workspace path.
 func touchesProtected(m *manifest.Manifest, cwd, cmd string) (string, bool) {
 	globs := protectedFor(m)
+	// `cd ../.. && echo x > ws.yaml` changes what a relative path means mid-command. Every
+	// directory the command may be in is tried: the hook's cwd, each cd target, and the workspace root.
+	cwds := []string{cwd}
+	check := func(token string) (string, bool) {
+		for _, c := range cwds {
+			if rel, hit := checkAt(m, globs, c, token); hit {
+				return rel, true
+			}
+		}
+		return "", false
+	}
+	for _, seg := range segmentSplit.Split(cmd, -1) {
+		fields := strings.Fields(seg)
+		if len(fields) > 0 && (fields[0] == "cd" || fields[0] == "pushd") {
+			cwds = append(cwds, m.Root)
+			for _, f := range fields[1:] {
+				f = strings.Trim(f, `"'`+"`")
+				if f == "" || strings.HasPrefix(f, "-") || strings.HasPrefix(f, "$") || strings.HasPrefix(f, "~") {
+					continue
+				}
+				cwds = append(cwds, absFrom(cwds[len(cwds)-1], filepath.FromSlash(strings.ReplaceAll(f, "\\", "/"))))
+			}
+		}
+	}
+	return scanSegments(cmd, check)
+}
+
+// checkAt classifies one path token as seen from cwd.
+func checkAt(m *manifest.Manifest, globs []string, cwd, token string) (string, bool) {
 	check := func(token string) (string, bool) {
 		if token == "/dev/null" || strings.EqualFold(token, "nul") {
 			return "", false
@@ -181,6 +210,10 @@ func touchesProtected(m *manifest.Manifest, cwd, cmd string) (string, bool) {
 		}
 		return "", false
 	}
+	return check(token)
+}
+
+func scanSegments(cmd string, check func(string) (string, bool)) (string, bool) {
 	for _, seg := range segmentSplit.Split(cmd, -1) {
 		for _, mm := range redirectRe.FindAllStringSubmatch(seg, -1) {
 			if rel, hit := check(mm[1]); hit {
@@ -237,7 +270,14 @@ func inGitDir(abs string) bool {
 	return false
 }
 
+var agentEnvTamperRe = regexp.MustCompile(`(?i)(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|\b(CLAUDECODE|WS_ROLE)=\s`)
+
 func privileged(cmd string) bool {
+	// Hiding the agent environment from ws (so it takes the session for a human) is itself
+	// privileged, wherever in the command line the ws call is.
+	if agentEnvTamperRe.MatchString(cmd) && wsWordRe.MatchString(cmd) {
+		return true
+	}
 	for _, seg := range segmentSplit.Split(cmd, -1) {
 		if wsWordRe.MatchString(seg) && privilegedRe.MatchString(seg) {
 			return true

@@ -43,9 +43,39 @@ func Evaluate(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []
 	return problems
 }
 
-// Preconditions are the deterministic, re-computed parts of the gate: locked requirement,
-// branches, clean trees, committed configuration, rules, static checks and acceptance commands.
+// Preconditions are the deterministic parts of the diagnostic gate: Structural plus rules,
+// static checks and acceptance commands on the working tree.
 func Preconditions(m *manifest.Manifest, in *initiative.Initiative) []string {
+	problems := Structural(m, in)
+	rep := check.Run(m, check.Options{Projects: in.Scope(m), Accept: in.Accept})
+	if !rep.OK {
+		problems = append(problems, "ws check falla:\n"+indent(rep.Text()))
+	}
+	return problems
+}
+
+// evaluateRecorded is what ship requires after verifying and judging: Structural, evidence
+// bound to the snapshot and a PASS bound to code, requirement and configuration.
+func evaluateRecorded(m *manifest.Manifest, in *initiative.Initiative) []string {
+	problems := Structural(m, in)
+	for _, name := range in.Scope(m) {
+		p, _ := m.Project(name)
+		if p.Verify == nil || !gitx.IsRepo(m.Dir(p)) {
+			continue
+		}
+		if err := verify.Validate(m, in, p); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", name, err))
+		}
+	}
+	if err := judge.CurrentPass(m, in); err != nil {
+		problems = append(problems, err.Error())
+	}
+	return problems
+}
+
+// Structural checks what does not depend on running project code: locked and committed
+// requirement and spec, branches, clean trees, new commits and committed configuration.
+func Structural(m *manifest.Manifest, in *initiative.Initiative) []string {
 	var problems []string
 	add := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
 	if err := in.CheckRequirement(); err != nil {
@@ -110,10 +140,6 @@ func Preconditions(m *manifest.Manifest, in *initiative.Initiative) []string {
 	} else if len(dirty) > 0 {
 		add("configuración protegida con cambios sin commitear en el meta-repo (%s): un humano debe revisarla y commitearla", strings.Join(dirty, ", "))
 	}
-	rep := check.Run(m, check.Options{Projects: scope, Accept: in.Accept})
-	if !rep.OK {
-		add("ws check falla:\n%s", indent(rep.Text()))
-	}
 	return problems
 }
 
@@ -124,38 +150,48 @@ func indent(s string) string {
 type ShipOptions struct {
 	AutoMerge bool
 	DryRun    bool
+	// ExportDir writes the approval (bundles + SHAs + record) for an isolated publish job
+	// instead of pushing: the evaluating process never needs the write token.
+	ExportDir string
 	// JudgeCommand and JudgeTimeout run the fresh blind judge ship requires.
 	JudgeCommand string
 	JudgeTimeout time.Duration
-	// VerifiedAndJudgedInProcess is set only by `ws loop`, which has just verified and judged
-	// in this same process; every other caller re-verifies and re-judges here.
+	// VerifiedAndJudgedInProcess is set only by `ws loop`, which has just judged in this same
+	// process; every other caller judges here.
 	VerifiedAndJudgedInProcess bool
 }
 
-// Ship opens one PR per changed project (dependencies first) and optionally enables auto-merge.
-// Recorded evidence and verdicts are files an agent with a shell could forge, so ship trusts
-// neither: it re-runs the deterministic layers, re-verifies and runs a fresh blind judge in its
-// own process. The PASS that merges is always produced by the process that merges.
+// Ship takes a snapshot of the SHAs to merge, re-verifies them on a clean checkout of the
+// whole scope (setup first), runs a fresh blind judge, proves nothing moved, and then either
+// publishes those exact SHAs or exports them for an isolated publish job. Recorded evidence and
+// verdicts are files an agent with a shell could forge, so ship trusts neither.
 func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io.Writer) error {
-	if problems := Preconditions(m, in); len(problems) > 0 {
+	if problems := Structural(m, in); len(problems) > 0 {
 		return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
 	}
-	if o.DryRun {
-		fmt.Fprintln(out, "(dry-run) ship re-verificaría un checkout limpio del commit, correría ws verify y lanzaría un juez ciego nuevo antes de abrir PRs")
-	} else if problems := CleanCheckout(m, in, out); len(problems) > 0 {
-		return fmt.Errorf("gate cerrado: el commit que se va a pushear falla en un checkout limpio (¿depende de archivos ignorados, excluidos o locales?):\n  - %s", strings.Join(problems, "\n  - "))
+	snap, err := TakeSnapshot(m, in)
+	if err != nil {
+		return err
 	}
-	if !o.DryRun && !o.VerifiedAndJudgedInProcess {
-		fmt.Fprintln(out, "· ship: re-verificando en este proceso (no se confía en evidencia registrada)")
-		evs, err := verify.Run(m, in, nil, out)
+	if o.DryRun {
+		targets, err := buildTargets(m, in, snap)
 		if err != nil {
 			return err
 		}
-		for _, ev := range evs {
-			if !ev.OK {
-				return fmt.Errorf("gate cerrado: la verificación de %s falla:\n  - %s", ev.Project, strings.Join(ev.Problems, "\n  - "))
+		fmt.Fprintln(out, "(dry-run) ship verificaría un checkout limpio de todo el alcance en estos SHAs, lanzaría un juez ciego nuevo y publicaría exactamente estos commits:")
+		for _, t := range targets {
+			dep := ""
+			if len(t.Deps) > 0 {
+				dep = " (auto-merge tras " + strings.Join(t.Deps, ", ") + ")"
 			}
+			fmt.Fprintf(out, "(dry-run) %s: git push origin %s:refs/heads/%s; gh pr create --base %s%s\n", t.Name, t.SHA, t.Branch, t.Base, dep)
 		}
+		return nil
+	}
+	if problems := CleanVerify(m, in, snap, true, out); len(problems) > 0 {
+		return fmt.Errorf("gate cerrado: los SHAs a publicar fallan en un checkout limpio del alcance (¿dependen de archivos ignorados, excluidos o locales?):\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	if !o.VerifiedAndJudgedInProcess {
 		if strings.TrimSpace(o.JudgeCommand) == "" {
 			return fmt.Errorf("ws.yaml: falta agent.judge; ship necesita un juez ciego nuevo")
 		}
@@ -169,13 +205,27 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 			return fmt.Errorf("gate cerrado: el juez ciego de ship dio FAIL (ronda %d): %s", v.Round, v.File)
 		}
 	}
-	if problems := Evaluate(m, in, out); len(problems) > 0 {
-		if !o.DryRun {
-			return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
-		}
-		fmt.Fprintf(out, "(dry-run) con la evidencia/veredicto registrados hoy el gate estaría cerrado; ship los regenera:\n  - %s\n", strings.Join(problems, "\n  - "))
+	if err := snap.Unchanged(m); err != nil {
+		return fmt.Errorf("gate cerrado: %w", err)
 	}
-	pub, err := publishEvidence(m, in, o.DryRun, out)
+	if problems := evaluateRecorded(m, in); len(problems) > 0 {
+		return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	targets, err := buildTargets(m, in, snap)
+	if err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("no hay nada que publicar: ningún proyecto tiene commits nuevos")
+	}
+	if o.ExportDir != "" {
+		if err := Export(m, in, targets, o.AutoMerge, o.ExportDir, out); err != nil {
+			return err
+		}
+		in.Status = initiative.StatusApproved
+		return in.Save()
+	}
+	pub, err := publishEvidence(m, in, false, out)
 	if err != nil {
 		return err
 	}
@@ -190,97 +240,15 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 	if err := os.WriteFile(bodyFile, []byte(body), 0o644); err != nil {
 		return err
 	}
-	if in.PRs == nil {
-		in.PRs = map[string]string{}
-	}
-	autoMerge := o.AutoMerge
-	if autoMerge {
-		if missing := withoutEvidence(m, in); len(missing) > 0 {
-			// Auto-merge needs evidence beyond the judge: runtime verification or deterministic
-			// acceptance commands. Without it the PR is opened for human review only.
-			fmt.Fprintf(out, "• sin auto-merge: %s no tiene(n) evidencia runtime (verify) ni criterios de aceptación deterministas (--accept); el PR queda para revisión humana\n", strings.Join(missing, ", "))
-			autoMerge = false
+	push := func(t Target) error {
+		r := run.Git(run.Opts{Dir: t.Dir, Timeout: 10 * time.Minute}, "push", "origin", t.SHA+":refs/heads/"+t.Branch)
+		if !r.OK() {
+			return fmt.Errorf("%s", strings.TrimSpace(r.Output))
 		}
-	}
-	shipped := 0
-	for _, name := range m.TopoOrder(in.Projects) {
-		p, _ := m.Project(name)
-		dir := m.Dir(p)
-		base, err := gitx.BaseRef(dir, p.Branch)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		n, err := gitx.CommitsAhead(dir, base)
-		if err != nil {
-			return fmt.Errorf("%s: no se pudo contar commits sobre %s: %w", name, base, err)
-		}
-		if n == 0 {
-			fmt.Fprintf(out, "• %s: sin commits nuevos, no se abre PR\n", name)
-			continue
-		}
-		head, err := gitx.HeadSHA(dir)
-		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		title := fmt.Sprintf("[%s] %s", in.ID, in.Title)
-		steps := [][]string{
-			{"git", "push", "-u", "origin", in.Branch},
-		}
-		if o.DryRun {
-			for _, s := range steps {
-				fmt.Fprintf(out, "(dry-run) %s: %s\n", name, strings.Join(s, " "))
-			}
-			fmt.Fprintf(out, "(dry-run) %s: gh pr create --base %s --head %s --title %q --body-file %s\n", name, p.Branch, in.Branch, title, bodyFile)
-			if autoMerge {
-				fmt.Fprintf(out, "(dry-run) %s: gh pr merge --auto --squash --delete-branch --match-head-commit %s <pr>\n", name, head)
-			}
-			continue
-		}
-		if err := gitx.Push(dir, in.Branch); err != nil {
-			return fmt.Errorf("%s: %w", name, err)
-		}
-		url := in.PRs[name]
-		if url == "" {
-			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "view", in.Branch, "--json", "url")
-			if r.OK() {
-				var v struct{ URL string }
-				if json.Unmarshal([]byte(r.Stdout), &v) == nil {
-					url = v.URL
-				}
-			}
-		}
-		if url == "" {
-			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "create", "--base", p.Branch, "--head", in.Branch, "--title", title, "--body-file", bodyFile)
-			if !r.OK() {
-				return fmt.Errorf("%s: gh pr create: %s", name, strings.TrimSpace(r.Output))
-			}
-			lines := strings.Split(strings.TrimSpace(r.Stdout), "\n")
-			url = strings.TrimSpace(lines[len(lines)-1])
-		}
-		in.PRs[name] = url
-		shipped++
-		fmt.Fprintf(out, "✓ %s: %s\n", name, url)
-		mergeThis := autoMerge
-		if mergeThis {
-			if ok, why := requiredChecks(dir, p.Branch); !ok {
-				fmt.Fprintf(out, "  sin auto-merge en %s: %s en %s; queda para revisión humana\n", name, why, p.Branch)
-				mergeThis = false
-			}
-		}
-		if mergeThis {
-			// Bound to the exact commit that passed the gate: anything pushed later is not merged.
-			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "merge", url, "--auto", "--squash", "--delete-branch", "--match-head-commit", head)
-			if !r.OK() {
-				return fmt.Errorf("%s: gh pr merge --auto: %s (¿auto-merge habilitado en el repo y branch protection con checks requeridos?)", name, strings.TrimSpace(r.Output))
-			}
-			fmt.Fprintf(out, "  auto-merge activado (mergea cuando pase el CI del repo)\n")
-		}
-	}
-	if o.DryRun {
 		return nil
 	}
-	if shipped == 0 {
-		return fmt.Errorf("no se abrió ningún PR: ningún proyecto tiene commits nuevos")
+	if err := openPRs(m, in, targets, body, o.AutoMerge, push, out); err != nil {
+		return err
 	}
 	in.Status = initiative.StatusShipped
 	if err := in.Save(); err != nil {
@@ -309,85 +277,6 @@ func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Write
 	}
 	fmt.Fprintln(out, "✓ estado shipped y URLs de PR registrados en el meta-repo")
 	return nil
-}
-
-// CleanCheckout re-runs rules, the project's setup, static checks, acceptance commands and
-// runtime verification on a fresh worktree of exactly the commit that will be pushed, so
-// files that git ignores or excludes (and anything else outside the commit) cannot make a
-// change pass. Worktrees live next to the project (projects/.ws-clean-<name>) so relative
-// paths in ws.yaml keep working.
-func CleanCheckout(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []string {
-	var problems []string
-	dirs := map[string]string{}
-	var cleanups []func()
-	defer func() {
-		for _, c := range cleanups {
-			c()
-		}
-	}()
-	for _, name := range in.Projects {
-		p, _ := m.Project(name)
-		dir := m.Dir(p)
-		wt := filepath.Join(filepath.Dir(dir), ".ws-clean-"+name)
-		run.Git(run.Opts{Dir: dir}, "worktree", "remove", "--force", wt)
-		os.RemoveAll(wt)
-		run.Git(run.Opts{Dir: dir}, "worktree", "prune")
-		if r := run.Git(run.Opts{Dir: dir}, "worktree", "add", "--detach", wt, "HEAD"); !r.OK() {
-			problems = append(problems, fmt.Sprintf("%s: no se pudo crear el checkout limpio: %s", name, strings.TrimSpace(r.Output)))
-			continue
-		}
-		cleanups = append(cleanups, func() {
-			run.Git(run.Opts{Dir: dir}, "worktree", "remove", "--force", wt)
-			os.RemoveAll(wt)
-		})
-		dirs[name] = wt
-		if p.Setup != "" {
-			fmt.Fprintf(out, "· %s: setup en checkout limpio (%s)\n", name, p.Setup)
-			r := run.Shell(p.Setup, run.Opts{Dir: wt, AgentEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
-			if !r.OK() {
-				problems = append(problems, fmt.Sprintf("%s: setup `%s` falla en el checkout limpio:\n%s", name, p.Setup, indent(run.Tail(r.Output, 20))))
-			}
-		}
-	}
-	if len(problems) > 0 {
-		return problems
-	}
-	fmt.Fprintln(out, "· ship: reglas, checks y aceptación en checkout limpio del commit")
-	rep := check.Run(m, check.Options{Projects: in.Projects, Accept: in.Accept, Dirs: dirs})
-	if !rep.OK {
-		problems = append(problems, "ws check en checkout limpio:\n"+indent(rep.Text()))
-	}
-	for _, name := range in.Projects {
-		p, _ := m.Project(name)
-		if p.Verify == nil {
-			continue
-		}
-		evDir, err := os.MkdirTemp("", "ws-clean-evidence-")
-		if err != nil {
-			problems = append(problems, err.Error())
-			continue
-		}
-		ev := verify.RunAt(m, in, p, dirs[name], evDir, out)
-		os.RemoveAll(evDir)
-		if !ev.OK {
-			problems = append(problems, fmt.Sprintf("%s: verify en checkout limpio:\n      - %s", name, strings.Join(ev.Problems, "\n      - ")))
-		}
-	}
-	return problems
-}
-
-// requiredChecks reports whether the PR base branch has required status checks, so that
-// auto-merge waits for the project's own CI instead of merging immediately.
-func requiredChecks(dir, branch string) (bool, string) {
-	r := run.Exec(run.Opts{Dir: dir, Timeout: time.Minute}, "gh", "api", "repos/{owner}/{repo}/branches/"+branch+"/protection/required_status_checks",
-		"--jq", "((.checks // []) | length) + ((.contexts // []) | length)")
-	if !r.OK() {
-		return false, "sin protección de rama con checks requeridos (o sin permiso para verla)"
-	}
-	if strings.TrimSpace(r.Stdout) == "0" || strings.TrimSpace(r.Stdout) == "" {
-		return false, "la protección de rama no exige checks"
-	}
-	return true, ""
 }
 
 // withoutEvidence lists changed projects with neither runtime verification nor acceptance commands.

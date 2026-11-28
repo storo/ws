@@ -20,7 +20,14 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { chromium } = require("playwright");
+let chromium;
+try {
+  ({ chromium } = require("playwright"));
+} catch (err) {
+  // Missing Playwright is a broken environment, not a finding about the app: exit 2.
+  console.error(`verify/fuzz.mjs: no se pudo cargar playwright (¿falta \`npm ci\` en verify/?): ${err?.message ?? err}`);
+  process.exit(2);
+}
 
 const baseURL = process.env.WS_BASE_URL;
 if (!baseURL) {
@@ -66,7 +73,14 @@ if (process.env.WS_FEATURE_MAP) {
 }
 
 const origin = new URL(baseURL).origin;
-const browser = await chromium.launch();
+let browser;
+try {
+  browser = await chromium.launch();
+} catch (err) {
+  // The browser failing to start (not installed, no display libs) is the environment's fault.
+  console.error(`verify/fuzz.mjs: no se pudo iniciar el navegador (¿falta \`npx playwright install chromium\`?): ${err?.message ?? err}`);
+  process.exit(2);
+}
 const failures = [];
 const fuzzerErrors = [];
 try {
@@ -133,7 +147,9 @@ try {
       const shot = path.join(dir, `failure-${failures.length}.png`);
       await page.screenshot({ path: shot, fullPage: true }).catch(() => {});
       failures.push({ start, problems, steps: log });
-      // first line is the stable signature ws uses to deduplicate findings
+      // WS_FINDING is the stable signature ws uses to deduplicate findings: it must not
+      // contain anything that depends on the seed (steps, counters, timings).
+      console.log(`WS_FINDING: ${problems[0]} (desde ${start})`);
       console.log(`✗ ${problems[0]} (desde ${start})`);
       for (const p of problems.slice(1)) console.log(`  ${p}`);
       console.log(`  pasos:\n    ${log.slice(-15).join("\n    ")}`);

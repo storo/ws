@@ -37,7 +37,18 @@ var noiseRe = regexp.MustCompile(`0x[0-9a-f]+|\d+(\.\d+)?(ms|s|µs|ns)\b|\b\d{2,
 // dedupeKey identifies a failure independent of timings, addresses and counters.
 func dedupeKey(project, target, output string) string {
 	sig := ""
+	// A fuzzer can declare its own stable signature (WS_FINDING: <what failed>); it wins over
+	// any heuristic, because the last lines of a fuzz run usually depend on the seed.
 	for _, line := range strings.Split(output, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "WS_FINDING:"); ok {
+			sig = strings.TrimSpace(rest)
+			break
+		}
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if sig != "" {
+			break
+		}
 		if signalRe.MatchString(line) {
 			sig = strings.TrimSpace(line)
 			break

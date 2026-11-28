@@ -524,7 +524,8 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	}
 	contains(t, e.wsOK("gate", id), "gate abierto")
 	out = e.wsOK("ship", id, "--dry-run", "--auto-merge")
-	contains(t, out, "(dry-run) api: git push -u origin ws/"+id)
+	contains(t, out, "(dry-run) api: git push origin ")
+	contains(t, out, ":refs/heads/ws/"+id)
 
 	// tampering with evidence closes the gate; changing code invalidates evidence and the PASS
 	hello := filepath.Join(evDir, "hello", "hello.txt")
@@ -605,7 +606,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	body, _ := os.ReadFile(filepath.Join(e.dir, ".ws", "judge", id, "pr-body.md"))
 	contains(t, string(body), "initiatives/"+id+"/evidence/api/hello/hello.txt")
 	contains(t, string(body), "Juez ciego (ronda 5)")
-	contains(t, out, "re-verificando en este proceso")
+	contains(t, out, "checkout limpio de api")
 	contains(t, out, "juez ciego nuevo en este proceso")
 	if st := e.git(e.dir, "status", "--porcelain", "--", "initiatives"); st != "" {
 		t.Fatalf("ship left initiative files uncommitted:\n%s", st)
@@ -670,7 +671,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	e.commitMeta("judged " + id2)
 	ghBefore, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	out = e.wsOK("ship", id2, "--auto-merge")
-	contains(t, out, "sin auto-merge: lib no tiene(n) evidencia runtime")
+	contains(t, out, "sin auto-merge en lib: sin evidencia runtime")
 	ghAfter, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
 	if newCalls := string(ghAfter[len(ghBefore):]); !strings.Contains(newCalls, "pr create") || strings.Contains(newCalls, "pr merge") {
 		t.Fatalf("expected a PR without auto-merge, gh calls:\n%s", newCalls)
@@ -954,7 +955,7 @@ func TestShipRejectsWorkOutsideTheCommit(t *testing.T) {
 	contains(t, e.wsOK("judge", "run", id), "VERDICT: PASS")
 	contains(t, e.wsOK("gate", id), "gate abierto")
 	out := e.wsFail("ship", id, "--auto-merge")
-	contains(t, out, "falla en un checkout limpio")
+	contains(t, out, "fallan en un checkout limpio del alcance")
 	contains(t, out, "undefined: Version3")
 	if b, _ := os.ReadFile(filepath.Join(e.root, "gh.log")); len(b) > 0 {
 		t.Fatalf("nothing may be pushed or opened: %s", b)

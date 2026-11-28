@@ -67,27 +67,37 @@ ws initiative commit <id>       # lo juzgado tiene que ser exactamente lo que se
 ws verify <id>                  # evidencia en initiatives/<id>/evidence, ligada al fingerprint del código
 ws judge run <id>               # juez nuevo (WS_ROLE=judge): solo requerimiento + diff + comandos
 ws gate <id>                    # diagnóstico: checks, evidencia y PASS registrados sobre el código actual
-ws ship <id> --auto-merge       # (humano) publica evidencia en el meta-repo, push + gh pr create + auto-merge
+ws ship <id> --auto-merge       # (humano) fija SHAs, verifica checkout limpio del alcance, juez nuevo, push de esos SHAs + PRs enlazados
+ws ship <id> --export DIR       # igual, pero sin tocar GitHub: exporta SHAs aprobados (bundles) para un job de publicación aislado
+ws publish DIR                  # (job con token de escritura) pushea los SHAs aprobados y abre los PRs; no ejecuta código de proyectos
+ws publish --continue           # activa el auto-merge de cada PR cuando ya se mergearon los PRs de los que depende
 ```
+
+Un cambio compatible entre dos repos (p. ej. `lib` publica algo y `api` lo consume) es **una iniciativa con dos PRs enlazados**, cada uno con su evidencia. Se mergean en orden de dependencias: solo los PRs sin prerrequisitos dentro de la iniciativa reciben auto-merge al publicarse; los dependientes quedan en espera (`ws publish --continue`, que el workflow de CI corre en cada pasada) hasta que sus prerrequisitos estén mergeados, y se bloquean para un humano si alguno se cerró sin mergear.
 
 ## Modelo de confianza
 
 **La garantía dura es la separación de credenciales.** Un agente que corre con tu mismo usuario del sistema y tiene shell puede, en último término, esquivar cualquier guard basado en patrones (`sh script.sh`). Por eso lo que mergea corre donde el agente no llega:
 
-- **Outer loop y ship en CI** (`ws-loop.yml`): el meta-repo se clona limpio desde origin, ws re-verifica y re-juzga en su propio proceso, y el token con permiso de push y merge (`WS_REPOS_TOKEN`) solo existe en ese job. Los agentes (`claude -p`) corren dentro del job, pero los hooks los limitan y ningún resultado suyo se acepta sin re-ejecutarlo.
+- **Outer loop en CI, en dos jobs** (`ws-loop.yml`):
+  - `evaluate` corre los agentes y el código de los proyectos (checks, verify, fuzz) con **solo lectura** (`WS_READ_TOKEN`). `ws loop --export` re-verifica y re-juzga en su propio proceso y deja como único resultado los SHAs aprobados, sus bundles y los registros de iniciativa.
+  - `publish` tiene el token de push/PR/merge (`WS_REPOS_TOKEN`) pero **no ejecuta agentes, node ni código de ningún proyecto**: `ws publish` empuja exactamente esos SHAs (los repos y ramas salen de su propio `ws.yaml`, no de la aprobación) y abre los PRs. El código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
+  - `ws-check.yml` (corre sobre PRs y ejecuta código de proyectos) usa también solo `WS_READ_TOKEN`.
+  - Como defensa adicional, en Linux el proceso `ws` se marca no-volcable (`PR_SET_DUMPABLE=0`) para que el código hijo del mismo usuario no pueda leer su entorno por `/proc/<pid>/environ`. No cubre macOS ni Windows: allí la garantía es la separación de jobs.
 - **En los repos de proyecto**: protección de rama con checks requeridos y auto-merge solo para ese token. `ws ship` ata el merge al commit exacto que pasó el gate (`--match-head-commit`), así que un push posterior al PR no se mergea solo.
 - **En local**, si quieres la misma garantía, corre los agentes como otro usuario o en un contenedor (devcontainer) sin tu token de GitHub. Si no, los hooks son una barrera de mejor esfuerzo, y la última palabra la tiene el `ws ship` que corres tú.
 
 Lo que ws impone en cualquier caso:
 
 - **El PASS que mergea lo produce el proceso que mergea**: `ws ship` no confía en la evidencia ni en los veredictos guardados en disco. Antes de abrir PRs:
-  1. Crea un **worktree limpio de exactamente el commit que va a pushear** (`projects/.ws-clean-<nombre>`). Ahí corre el `setup` del proyecto (p. ej. `npm ci`), reglas, checks, criterios de aceptación y verify. Un archivo ignorado, excluido (`.git/info/exclude`) o sin commitear no puede hacer pasar un cambio.
-  2. Vuelve a correr `ws verify` y lanza un juez ciego nuevo.
+  1. **Fija los SHAs**: captura el HEAD de cada proyecto del alcance al empezar. Esos mismos valores se verifican, se juzgan, se publican (`git push origin <sha>:refs/heads/<rama>`) y autorizan el merge (`--match-head-commit <sha>`). Si algún HEAD se mueve durante el proceso, ship se niega.
+  2. Arma un **checkout limpio de todo el conjunto de repos del alcance** (los proyectos de la iniciativa y sus dependientes, cada uno en su SHA y con las mismas rutas relativas, para que `../lib` resuelva igual que en tu máquina). Corre primero el `setup` de cada proyecto (p. ej. `npm ci`) y luego reglas, checks, criterios de aceptación y verify. Un archivo ignorado, excluido (`.git/info/exclude`) o sin commitear no puede hacer pasar un cambio, y un clon recién hecho no necesita `setup` previo.
+  3. La evidencia de ese checkout limpio es la que queda registrada, y lanza un juez ciego nuevo.
 
   No existe `ws judge record`. `ws gate` es solo un diagnóstico.
 - **Credenciales fuera del alcance del código que escriben los agentes**: los agentes (`agent.implement`, `agent.judge`) y todo lo que ejecuta código de los proyectos (checks, aceptación, verify, la app, fuzz) corren con un entorno sin tokens ni secretos (`*TOKEN*`, `*SECRET*`, `GH_*`, `GITHUB_*`, `GIT_CONFIG_*`, `SSH_AUTH_SOCK`, ...). Se conservan `ANTHROPIC_*` y la configuración de proveedor de Claude Code. Los `git` que corre ws desactivan los hooks de git de los repos y el hook PreToolUse bloquea escrituras en `.git/`. La plantilla de CI pasa el token solo al proceso `ws` por entorno, nunca en un gitconfig.
-- **Auto-merge solo con red de seguridad**: se activa únicamente si la rama base del proyecto tiene checks requeridos (si no, el PR queda para revisión humana) y queda atado al commit verificado (`--match-head-commit`).
-- **La iniciativa está commiteada**: `ws initiative new` commitea `initiative.yaml` y `requirement.md` en el meta-repo. Si la crea un agente, no se commitea y queda con `source: agent`: un humano la revisa y la commitea. Desde una sesión de agente no se permite `--auto`. Gate y juez exigen que el requerimiento y la especificación (proyectos, criterios de aceptación, lock, reaperturas) sean idénticos a lo commiteado. Editarlos con cualquier herramienta, o un `ws initiative lock|reopen` que no commiteó un humano, deja el gate cerrado. Los agentes no pueden commitear: el hook bloquea `git commit/push/add/reset/...` y `.claude/settings.json` los deniega.
+- **Auto-merge solo con red de seguridad**: se activa únicamente si la rama base del proyecto tiene checks requeridos (si no, el PR queda para revisión humana), queda atado al commit verificado (`--match-head-commit`) y se habilita solo después de que todos los PRs de la iniciativa existan y estén enlazados entre sí, en orden de dependencias.
+- **La iniciativa está commiteada**: `ws initiative new` commitea `initiative.yaml` y `requirement.md` en el meta-repo. Si la crea un agente, no se commitea y queda con `source: agent`: un humano la revisa y la commitea. Desde una sesión de agente no se permite `--auto`, y el hook bloquea `ws initiative new --auto` y esconder `CLAUDECODE`/`WS_ROLE` (`env -u`, `unset`). Aunque algo de eso se saltara, `ws loop` solo implementa y mergea sin supervisión iniciativas de fuzz o cuya especificación ya esté en el upstream del meta-repo, es decir, pusheada por un humano. Gate y juez exigen que el requerimiento y la especificación (proyectos, criterios de aceptación, lock, reaperturas) sean idénticos a lo commiteado. Editarlos con cualquier herramienta, o un `ws initiative lock|reopen` que no commiteó un humano, deja el gate cerrado. Los agentes no pueden commitear: el hook bloquea `git commit/push/add/reset/...` y `.claude/settings.json` los deniega.
 - **Configuración protegida**: los agentes no pueden tocar `ws.yaml`, las reglas existentes, `verify/`, `.claude/`, `.github/`, `AGENTS.md`/`CLAUDE.md` de la raíz, los requerimientos, la evidencia ni los veredictos. La protección cubre Edit/Write sin distinguir mayúsculas y comandos Bash que escriben en esas rutas, resueltas contra el cwd. El gate exige que esa configuración esté commiteada y cada veredicto guarda su hash. Las reglas nuevas y sus fixtures sí se pueden crear (`/correct`); un humano las commitea.
 - **Privilegios**: `ws ship`, `ws loop`, `ws initiative lock` y `ws initiative reopen` se niegan a correr en una sesión de agente (`CLAUDECODE`/`WS_ROLE`) y el hook los bloquea en Bash. Si un agente lo logra por otra vía, el cambio queda sin commitear y el gate sigue cerrado.
 - **Evidencia y veredicto caducan solos**: se ligan al fingerprint de cada proyecto (HEAD + diff + untracked), y el veredicto también al requerimiento, a los criterios y a la configuración protegida. `evidence.json` se contrasta con el disco: archivos exactos, incluido `output.log`, y hashes.
@@ -132,7 +142,8 @@ Fuzzers:
 - **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit distinto de 0 es un hallazgo.
 - **UI "como usuario"**: `verify/fuzz.mjs` con `server: true` levanta la app con la config de `verify` y la recorre al azar con Playwright. Hace clicks, llena campos con valores borde (vacío, 5000 caracteres, unicode, inyección), Enter, back y reload. Falla ante excepciones, `console.error`, HTTP 5xx o crash.
   - La semilla se imprime como `WS_REPRO_ENV: WS_FUZZ_SEED=<n>` y queda fijada en el criterio de aceptación del fix.
-  - Exit 2 significa que el propio fuzzer falló, y entonces no se abre ninguna iniciativa.
+  - Exit 2 significa que el propio fuzzer falló, y entonces no se abre ninguna iniciativa. Eso incluye que falte Playwright o que el navegador no arranque.
+  - Para deduplicar usa la línea `WS_FINDING: <qué falló>`, que no depende de la semilla; otros fuzzers pueden imprimirla también.
 
 ```yaml
     fuzz:
@@ -141,7 +152,7 @@ Fuzzers:
         run: node ../../verify/fuzz.mjs
 ```
 
-`agent.implement` y `agent.judge` reciben el prompt por stdin (por defecto `claude -p ...`). En CI, `ws-loop.yml` corre ante un `repository_dispatch: release` de cualquier proyecto, a diario o a mano, y commitea iniciativas, evidencia y veredictos al meta-repo.
+`agent.implement` y `agent.judge` reciben el prompt por stdin (por defecto `claude -p ...`). En CI, `ws-loop.yml` corre ante un `repository_dispatch: release` de cualquier proyecto, a diario o a mano: el job `evaluate` exporta las aprobaciones (`ws loop --export`) y el job `publish` las publica y commitea iniciativas, evidencia y veredictos al meta-repo. Secretos: `ANTHROPIC_API_KEY`, `WS_READ_TOKEN` (lectura de los repos), `WS_REPOS_TOKEN` (escritura, solo el job `publish`), `WS_DISPATCH_TOKEN`. Con auto-merge desactivado, `ws publish` abre los PRs enlazados y un humano los mergea.
 
 ## Desarrollo
 

@@ -59,6 +59,8 @@ type Evidence struct {
 	Steps       []StepEvidence `json:"steps"`
 	OK          bool           `json:"ok"`
 	Problems    []string       `json:"problems,omitempty"`
+	// CleanCheckout marks evidence produced by `ws ship` from a fresh worktree of Head.
+	CleanCheckout bool `json:"clean_checkout,omitempty"`
 }
 
 // Feature map: what a user can do, so agents verify behaviour from the user's point of view.
@@ -153,17 +155,23 @@ func rel(root, p string) string {
 }
 
 func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, out io.Writer) *Evidence {
-	return runProjectAt(m, in, p, m.Dir(p), runEvidenceDir(m, in, p.Name), out)
+	return runProjectAt(m, in, p, m.Dir(p), runEvidenceDir(m, in, p.Name), false, out)
 }
 
 // RunAt verifies a project from another checkout of it (e.g. a clean worktree of the commit
 // being shipped), writing throwaway evidence to evDir. Used for pass/fail, not as the record.
 func RunAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, out io.Writer) *Evidence {
-	return runProjectAt(m, in, p, dir, evDir, out)
+	return runProjectAt(m, in, p, dir, evDir, false, out)
 }
 
-func runProjectAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, out io.Writer) *Evidence {
-	ev := &Evidence{Project: p.Name, Initiative: in.ID, Created: time.Now().UTC(), Steps: []StepEvidence{}}
+// RunClean verifies a clean worktree of a commit and records the evidence as such: it stays
+// valid while the project's working tree is clean and at the same commit.
+func RunClean(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, out io.Writer) *Evidence {
+	return runProjectAt(m, in, p, dir, evDir, true, out)
+}
+
+func runProjectAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, clean bool, out io.Writer) *Evidence {
+	ev := &Evidence{Project: p.Name, Initiative: in.ID, Created: time.Now().UTC(), Steps: []StepEvidence{}, CleanCheckout: clean}
 	fail := func(format string, a ...any) {
 		ev.Problems = append(ev.Problems, fmt.Sprintf(format, a...))
 	}
@@ -247,7 +255,10 @@ func runProjectAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.P
 		}
 		fmt.Fprintf(out, "· %s: verify %s (%s)\n", p.Name, s.Name, s.Run)
 		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, AgentEnv: true, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
-		_ = os.WriteFile(filepath.Join(stepDir, "output.log"), []byte(r.Output), 0o644)
+		if err := os.WriteFile(filepath.Join(stepDir, "output.log"), []byte(r.Output), 0o644); err != nil {
+			fail("no se pudo escribir output.log de %s: %v", s.Name, err)
+			return ev
+		}
 		se := StepEvidence{Name: s.Name, Command: s.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
 		if r.Err != nil {
 			se.Error = r.Err.Error()
@@ -338,7 +349,13 @@ func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Proje
 		return err
 	}
 	if cur != ev.Fingerprint {
-		return fmt.Errorf("evidencia obsoleta: el código cambió desde la verificación (%s ≠ %s); corre `ws verify %s`", ev.Fingerprint, cur, in.ID)
+		// Evidence from a clean worktree is bound to the commit: valid while the working tree
+		// is exactly that commit with nothing uncommitted.
+		head, herr := gitx.HeadSHA(m.Dir(p))
+		dirty, derr := gitx.Dirty(m.Dir(p))
+		if !ev.CleanCheckout || herr != nil || derr != nil || dirty || head != ev.Head {
+			return fmt.Errorf("evidencia obsoleta: el código cambió desde la verificación (%s ≠ %s); corre `ws verify %s`", ev.Fingerprint, cur, in.ID)
+		}
 	}
 	if len(ev.Steps) != len(p.Verify.Steps) {
 		return fmt.Errorf("la evidencia tiene %d steps y ws.yaml declara %d: vuelve a verificar", len(ev.Steps), len(p.Verify.Steps))

@@ -1,0 +1,602 @@
+package gate
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
+	"github.com/storo/ws/internal/manifest"
+	"github.com/storo/ws/internal/run"
+)
+
+// Merge states per project PR.
+const (
+	MergeAuto    = "auto"    // auto-merge enabled, bound to the approved SHA
+	MergeWaiting = "waiting" // auto-merge waits until the PRs it depends on are merged
+	MergeManual  = "manual"  // human review: no evidence, no required checks, or auto-merge off
+	MergeMerged  = "merged"
+	MergeBlocked = "blocked" // a PR it depends on was closed without merging
+)
+
+// Target is one project PR of an initiative, pinned to an approved SHA.
+type Target struct {
+	Name     string   `json:"name"`
+	Base     string   `json:"base"`
+	Branch   string   `json:"branch"`
+	SHA      string   `json:"sha"`
+	Deps     []string `json:"depends_on,omitempty"` // initiative projects it depends on
+	Evidence bool     `json:"evidence"`             // runtime verify or acceptance commands
+	Dir      string   `json:"-"`                    // local checkout (empty in isolated publish)
+	Slug     string   `json:"-"`                    // owner/repo on GitHub, from ws.yaml
+}
+
+// Approval is what an evaluation job hands to an isolated publish job: SHAs, not code to run.
+type Approval struct {
+	Initiative string    `json:"initiative"`
+	Title      string    `json:"title"`
+	AutoMerge  bool      `json:"auto_merge"`
+	Approved   time.Time `json:"approved"`
+	Targets    []Target  `json:"targets"`
+}
+
+func slugOf(repo string) string {
+	if mm := githubRe.FindStringSubmatch(strings.TrimSpace(repo)); mm != nil {
+		return mm[1] + "/" + mm[2]
+	}
+	return ""
+}
+
+// depsWithin returns the initiative projects that name depends on, transitively.
+func depsWithin(m *manifest.Manifest, name string, set map[string]bool) []string {
+	seen := map[string]bool{}
+	var walk func(n string)
+	walk = func(n string) {
+		p, ok := m.Project(n)
+		if !ok {
+			return
+		}
+		for _, d := range p.DependsOn {
+			if !seen[d] {
+				seen[d] = true
+				walk(d)
+			}
+		}
+	}
+	walk(name)
+	var out []string
+	for d := range seen {
+		if set[d] {
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func buildTargets(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot) ([]Target, error) {
+	set := map[string]bool{}
+	for _, n := range in.Projects {
+		set[n] = true
+	}
+	evidence := map[string]bool{}
+	for _, n := range in.Projects {
+		evidence[n] = true
+	}
+	for _, n := range withoutEvidence(m, in) {
+		evidence[n] = false
+	}
+	var out []Target
+	for _, name := range m.TopoOrder(in.Projects) {
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		base, err := gitx.BaseRef(dir, p.Branch)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		n, err := gitx.CommitsAhead(dir, base)
+		if err != nil {
+			return nil, fmt.Errorf("%s: no se pudo contar commits sobre %s: %w", name, base, err)
+		}
+		if n == 0 {
+			continue
+		}
+		out = append(out, Target{Name: name, Base: p.Branch, Branch: in.Branch, SHA: snap[name], Deps: depsWithin(m, name, set),
+			Evidence: evidence[name], Dir: dir, Slug: slugOf(p.Repo)})
+	}
+	// a dependency without its own PR (no changes) does not hold anyone back
+	shipped := map[string]bool{}
+	for _, t := range out {
+		shipped[t.Name] = true
+	}
+	for i := range out {
+		var deps []string
+		for _, d := range out[i].Deps {
+			if shipped[d] {
+				deps = append(deps, d)
+			}
+		}
+		out[i].Deps = deps
+	}
+	return out, nil
+}
+
+// gh runs a gh command for a target: `--repo owner/repo` when known (isolated publish has no
+// checkout), otherwise from the project's checkout so gh infers the repository.
+func gh(t Target, args ...string) run.Result {
+	if t.Slug != "" && len(args) > 0 && args[0] == "pr" {
+		args = append(args, "--repo", t.Slug)
+	}
+	return run.Exec(run.Opts{Dir: t.Dir, Timeout: 2 * time.Minute}, "gh", args...)
+}
+
+// requiredChecks reports whether the PR base branch has required status checks, so that
+// auto-merge waits for the project's own CI instead of merging immediately.
+func requiredChecks(t Target) (bool, string) {
+	repo := "{owner}/{repo}"
+	if t.Slug != "" {
+		repo = t.Slug
+	}
+	r := run.Exec(run.Opts{Dir: t.Dir, Timeout: time.Minute}, "gh", "api", "repos/"+repo+"/branches/"+t.Base+"/protection/required_status_checks",
+		"--jq", "((.checks // []) | length) + ((.contexts // []) | length)")
+	if !r.OK() {
+		return false, "sin protección de rama con checks requeridos (o sin permiso para verla)"
+	}
+	if v := strings.TrimSpace(r.Stdout); v == "0" || v == "" {
+		return false, "la protección de rama no exige checks"
+	}
+	return true, ""
+}
+
+// enableAutoMerge turns on auto-merge bound to the approved SHA, or explains why not.
+func enableAutoMerge(t Target, url string, out io.Writer) (string, error) {
+	if !t.Evidence {
+		fmt.Fprintf(out, "  sin auto-merge en %s: sin evidencia runtime (verify) ni criterios de aceptación deterministas; queda para revisión humana\n", t.Name)
+		return MergeManual, nil
+	}
+	if ok, why := requiredChecks(t); !ok {
+		fmt.Fprintf(out, "  sin auto-merge en %s: %s en %s; queda para revisión humana\n", t.Name, why, t.Base)
+		return MergeManual, nil
+	}
+	r := gh(t, "pr", "merge", url, "--auto", "--squash", "--delete-branch", "--match-head-commit", t.SHA)
+	if !r.OK() {
+		return "", fmt.Errorf("%s: gh pr merge --auto: %s", t.Name, strings.TrimSpace(r.Output))
+	}
+	fmt.Fprintf(out, "  auto-merge activado en %s, atado a %s (mergea cuando pase el CI del repo)\n", t.Name, short(t.SHA))
+	return MergeAuto, nil
+}
+
+// openPRs pushes every approved SHA, opens (or reuses) every PR, links them to each other and
+// only then enables auto-merge — for projects without pending dependencies. A failure before
+// the last step leaves no auto-merge enabled anywhere. Dependents wait (`ws publish --continue`)
+// until the PRs they depend on are merged, so merge order follows the dependency graph.
+func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, body string, autoMerge bool, push func(Target) error, out io.Writer) error {
+	for _, t := range targets {
+		if err := push(t); err != nil {
+			return fmt.Errorf("%s: push de %s: %w", t.Name, short(t.SHA), err)
+		}
+	}
+	tmpDir, err := os.MkdirTemp("", "ws-pr-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	bodyFile := filepath.Join(tmpDir, "body.md")
+	if err := os.WriteFile(bodyFile, []byte(body), 0o644); err != nil {
+		return err
+	}
+	if in.PRs == nil {
+		in.PRs = map[string]string{}
+	}
+	title := fmt.Sprintf("[%s] %s", in.ID, in.Title)
+	for _, t := range targets {
+		url := ""
+		if r := gh(t, "pr", "view", t.Branch, "--json", "url", "--jq", ".url"); r.OK() {
+			url = strings.TrimSpace(r.Stdout)
+		}
+		if url == "" {
+			r := gh(t, "pr", "create", "--base", t.Base, "--head", t.Branch, "--title", title, "--body-file", bodyFile)
+			if !r.OK() {
+				return fmt.Errorf("%s: gh pr create: %s", t.Name, strings.TrimSpace(r.Output))
+			}
+			lines := strings.Split(strings.TrimSpace(r.Stdout), "\n")
+			url = strings.TrimSpace(lines[len(lines)-1])
+		}
+		in.PRs[t.Name] = url
+		fmt.Fprintf(out, "✓ %s: %s (%s)\n", t.Name, url, short(t.SHA))
+	}
+	if len(targets) > 1 {
+		var b strings.Builder
+		b.WriteString(body)
+		b.WriteString("\n\n## PRs de esta iniciativa (se mergean en este orden)\n\n")
+		for _, t := range targets {
+			dep := ""
+			if len(t.Deps) > 0 {
+				dep = " — espera a " + strings.Join(t.Deps, ", ")
+			}
+			fmt.Fprintf(&b, "- **%s** `%s`: %s%s\n", t.Name, short(t.SHA), in.PRs[t.Name], dep)
+		}
+		if err := os.WriteFile(bodyFile, []byte(b.String()), 0o644); err != nil {
+			return err
+		}
+		for _, t := range targets {
+			if r := gh(t, "pr", "edit", in.PRs[t.Name], "--body-file", bodyFile); !r.OK() {
+				return fmt.Errorf("%s: gh pr edit (enlaces entre PRs): %s", t.Name, strings.TrimSpace(r.Output))
+			}
+		}
+	}
+	if in.SHAs == nil {
+		in.SHAs = map[string]string{}
+	}
+	in.Merge = map[string]string{}
+	for _, t := range targets {
+		in.SHAs[t.Name] = t.SHA
+		switch {
+		case !autoMerge:
+			in.Merge[t.Name] = MergeManual
+		case len(t.Deps) > 0:
+			in.Merge[t.Name] = MergeWaiting
+			fmt.Fprintf(out, "  %s: auto-merge en espera hasta que se mergee %s (ws publish --continue)\n", t.Name, strings.Join(t.Deps, ", "))
+		default:
+			state, err := enableAutoMerge(t, in.PRs[t.Name], out)
+			if err != nil {
+				return err
+			}
+			in.Merge[t.Name] = state
+		}
+	}
+	return nil
+}
+
+// targetsFromRecord rebuilds targets of a shipped initiative from its recorded SHAs.
+func targetsFromRecord(m *manifest.Manifest, in *initiative.Initiative) []Target {
+	set := map[string]bool{}
+	for n := range in.SHAs {
+		set[n] = true
+	}
+	evidence := map[string]bool{}
+	for _, n := range in.Projects {
+		evidence[n] = true
+	}
+	for _, n := range withoutEvidence(m, in) {
+		evidence[n] = false
+	}
+	var out []Target
+	for _, name := range m.TopoOrder(keysOf(in.SHAs)) {
+		p, _ := m.Project(name)
+		t := Target{Name: name, Base: p.Branch, Branch: in.Branch, SHA: in.SHAs[name], Deps: depsWithin(m, name, set), Evidence: evidence[name], Slug: slugOf(p.Repo)}
+		if gitx.IsRepo(m.Dir(p)) {
+			t.Dir = m.Dir(p)
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func keysOf(mp map[string]string) []string {
+	out := make([]string, 0, len(mp))
+	for k := range mp {
+		out = append(out, k)
+	}
+	return out
+}
+
+// Continue advances merge order: a waiting PR gets auto-merge once every PR it depends on is
+// merged; if one of them was closed without merging, it is blocked for a human.
+func Continue(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) (bool, error) {
+	if len(in.Merge) == 0 {
+		return false, nil
+	}
+	targets := targetsFromRecord(m, in)
+	state := func(t Target) string {
+		r := gh(t, "pr", "view", in.PRs[t.Name], "--json", "state", "--jq", ".state")
+		if !r.OK() {
+			return ""
+		}
+		return strings.TrimSpace(r.Stdout)
+	}
+	changed := false
+	byName := map[string]Target{}
+	for _, t := range targets {
+		byName[t.Name] = t
+		if st := state(t); st == "MERGED" && in.Merge[t.Name] != MergeMerged {
+			in.Merge[t.Name] = MergeMerged
+			changed = true
+			fmt.Fprintf(out, "✓ %s: mergeado\n", t.Name)
+		}
+	}
+	for _, t := range targets {
+		if in.Merge[t.Name] != MergeWaiting {
+			continue
+		}
+		ready, blocked := true, ""
+		for _, d := range t.Deps {
+			switch in.Merge[d] {
+			case MergeMerged:
+			case MergeBlocked:
+				blocked = d
+			default:
+				if st := state(byName[d]); st == "CLOSED" {
+					blocked = d
+				}
+				ready = false
+			}
+		}
+		if blocked != "" {
+			in.Merge[t.Name] = MergeBlocked
+			changed = true
+			fmt.Fprintf(out, "✗ %s: bloqueado, el PR de %s se cerró sin mergear; requiere revisión humana\n", t.Name, blocked)
+			continue
+		}
+		if !ready {
+			fmt.Fprintf(out, "• %s: sigue esperando a %s\n", t.Name, strings.Join(t.Deps, ", "))
+			continue
+		}
+		st, err := enableAutoMerge(t, in.PRs[t.Name], out)
+		if err != nil {
+			return changed, err
+		}
+		in.Merge[t.Name] = st
+		changed = true
+	}
+	if changed {
+		if err := in.Save(); err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
+}
+
+// HasWaiting reports PRs still waiting for their dependencies to merge.
+func HasWaiting(in *initiative.Initiative) bool {
+	for _, s := range in.Merge {
+		if s == MergeWaiting {
+			return true
+		}
+	}
+	return false
+}
+
+// Export writes what an isolated publish job needs: one git bundle per project holding its
+// approved SHA, approval.json with the SHAs, and the initiative record (requirement, evidence,
+// verdicts). Nothing is pushed.
+func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, autoMerge bool, dir string, out io.Writer) error {
+	dst := filepath.Join(dir, in.ID)
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	ref := "refs/ws-export/" + in.ID
+	for _, t := range targets {
+		if r := run.Git(run.Opts{Dir: t.Dir}, "update-ref", ref, t.SHA); !r.OK() {
+			return fmt.Errorf("%s: %s", t.Name, strings.TrimSpace(r.Output))
+		}
+		r := run.Git(run.Opts{Dir: t.Dir, Timeout: 10 * time.Minute}, "bundle", "create", filepath.Join(dst, t.Name+".bundle"), ref)
+		run.Git(run.Opts{Dir: t.Dir}, "update-ref", "-d", ref)
+		if !r.OK() {
+			return fmt.Errorf("%s: git bundle: %s", t.Name, strings.TrimSpace(r.Output))
+		}
+	}
+	ap := Approval{Initiative: in.ID, Title: in.Title, AutoMerge: autoMerge, Approved: time.Now().UTC(), Targets: targets}
+	b, _ := json.MarshalIndent(ap, "", "  ")
+	if err := os.WriteFile(filepath.Join(dst, "approval.json"), b, 0o644); err != nil {
+		return err
+	}
+	if err := copyTree(in.Dir, filepath.Join(dst, "initiative")); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "✓ aprobación exportada en %s (%d proyecto(s)); publícala con `ws publish %s` en un job con el token de escritura\n", dst, len(targets), dir)
+	return nil
+}
+
+// Publish runs in an isolated job holding the write token: it never executes project code
+// nor agents. For each exported approval it fetches the approved SHAs from the bundles,
+// pushes exactly those SHAs to the repositories declared in its own committed ws.yaml, records
+// the initiative in the meta-repo and opens the PRs (auto-merge only with evidence and required
+// checks, in dependency order). The project's own CI, required by branch protection, is the
+// deterministic gate for code this job never runs.
+func Publish(m *manifest.Manifest, dir string, out io.Writer) error {
+	if err := importRecords(m, dir, out); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	published := 0
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), "_") {
+			continue
+		}
+		apPath := filepath.Join(dir, e.Name(), "approval.json")
+		raw, err := os.ReadFile(apPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var ap Approval
+		if err := json.Unmarshal(raw, &ap); err != nil {
+			return fmt.Errorf("%s: %w", apPath, err)
+		}
+		if ap.Initiative != e.Name() || len(ap.Targets) == 0 {
+			return fmt.Errorf("%s: aprobación inválida", apPath)
+		}
+		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, out); err != nil {
+			return fmt.Errorf("%s: %w", ap.Initiative, err)
+		}
+		published++
+	}
+	if published == 0 {
+		fmt.Fprintln(out, "(no hay aprobaciones que publicar)")
+	}
+	return nil
+}
+
+func publishOne(m *manifest.Manifest, apDir string, ap Approval, out io.Writer) error {
+	// The initiative record travels with the approval; the repositories, branches and the
+	// dependency graph come from this job's own committed ws.yaml, never from the approval.
+	dst := filepath.Join(m.Root, "initiatives", ap.Initiative)
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	if err := copyTree(filepath.Join(apDir, "initiative"), dst); err != nil {
+		return err
+	}
+	in, err := initiative.Load(m, ap.Initiative)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp("", "ws-publish-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	set := map[string]bool{}
+	for _, t := range ap.Targets {
+		set[t.Name] = true
+	}
+	var targets []Target
+	for _, a := range ap.Targets {
+		p, ok := m.Project(a.Name)
+		if !ok || !contains(in.Projects, a.Name) {
+			return fmt.Errorf("la aprobación incluye %q, que no es un proyecto de la iniciativa en ws.yaml", a.Name)
+		}
+		repoDir := filepath.Join(tmp, a.Name+".git")
+		if r := run.Git(run.Opts{}, "init", "-q", "--bare", repoDir); !r.OK() {
+			return fmt.Errorf("%s: %s", a.Name, strings.TrimSpace(r.Output))
+		}
+		bundle := filepath.Join(apDir, a.Name+".bundle")
+		if r := run.Git(run.Opts{Dir: repoDir, Timeout: 10 * time.Minute}, "fetch", "-q", bundle, "refs/ws-export/"+ap.Initiative+":refs/ws/approved"); !r.OK() {
+			return fmt.Errorf("%s: el bundle no contiene la aprobación: %s", a.Name, strings.TrimSpace(r.Output))
+		}
+		got := run.Git(run.Opts{Dir: repoDir}, "rev-parse", "refs/ws/approved")
+		if !got.OK() || strings.TrimSpace(got.Stdout) != a.SHA {
+			return fmt.Errorf("%s: el bundle apunta a %s y la aprobación a %s", a.Name, strings.TrimSpace(got.Stdout), a.SHA)
+		}
+		targets = append(targets, Target{Name: a.Name, Base: p.Branch, Branch: in.Branch, SHA: a.SHA, Deps: depsWithin(m, a.Name, set),
+			Evidence: !contains(withoutEvidence(m, in), a.Name), Dir: repoDir, Slug: slugOf(p.Repo)})
+		targets[len(targets)-1].Dir = "" // gh runs with --repo; the bare repo is only for pushing
+		if targets[len(targets)-1].Slug == "" {
+			return fmt.Errorf("%s: la publicación aislada necesita un repo de GitHub en ws.yaml (repo: %s)", a.Name, p.Repo)
+		}
+	}
+	pushFrom := func(t Target) error {
+		p, _ := m.Project(t.Name)
+		r := run.Git(run.Opts{Dir: filepath.Join(tmp, t.Name+".git"), Timeout: 10 * time.Minute}, "push", "-q", p.Repo, t.SHA+":refs/heads/"+t.Branch)
+		if !r.OK() {
+			return errors.New(strings.TrimSpace(r.Output))
+		}
+		return nil
+	}
+	pub, err := publishEvidence(m, in, false, out)
+	if err != nil {
+		return err
+	}
+	body, err := prBody(m, in, pub)
+	if err != nil {
+		return err
+	}
+	if err := openPRs(m, in, m2Order(m, targets), body, ap.AutoMerge, pushFrom, out); err != nil {
+		return err
+	}
+	in.Status = initiative.StatusShipped
+	if err := in.Save(); err != nil {
+		return err
+	}
+	return recordShipped(m, in, out)
+}
+
+func m2Order(m *manifest.Manifest, ts []Target) []Target {
+	by := map[string]Target{}
+	var names []string
+	for _, t := range ts {
+		by[t.Name] = t
+		names = append(names, t.Name)
+	}
+	var out []Target
+	for _, n := range m.TopoOrder(names) {
+		out = append(out, by[n])
+	}
+	return out
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
+}
+
+// ExportRecords copies every initiative record to dir/_initiatives for the publish job.
+func ExportRecords(m *manifest.Manifest, dir string) error {
+	src := initiative.Root(m)
+	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	dst := filepath.Join(dir, "_initiatives")
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return copyTree(src, dst)
+}
+
+// importRecords brings exported initiative records into the meta-repo and commits them.
+func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
+	src := filepath.Join(dir, "_initiatives")
+	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err := copyTree(src, initiative.Root(m)); err != nil {
+		return err
+	}
+	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
+	if r := gitm("add", "--", "initiatives"); !r.OK() {
+		return fmt.Errorf("meta-repo: git add initiatives: %s", strings.TrimSpace(r.Output))
+	}
+	if r := gitm("diff", "--cached", "--quiet", "--", "initiatives"); r.ExitCode != 1 {
+		return nil
+	}
+	if r := gitm("commit", "-m", "ws loop: estado de iniciativas", "--", "initiatives"); !r.OK() {
+		return fmt.Errorf("meta-repo: commit de iniciativas: %s", strings.TrimSpace(r.Output))
+	}
+	fmt.Fprintln(out, "✓ registros de iniciativas del loop commiteados en el meta-repo")
+	return nil
+}
+
+// ContinueAll advances merge order for every shipped initiative with waiting PRs.
+func ContinueAll(m *manifest.Manifest, out io.Writer) error {
+	list, err := initiative.List(m)
+	if err != nil {
+		return err
+	}
+	for _, in := range list {
+		if in.Status != initiative.StatusShipped || !HasWaiting(in) {
+			continue
+		}
+		fmt.Fprintf(out, "· %s\n", in.ID)
+		changed, err := Continue(m, in, out)
+		if err != nil {
+			return fmt.Errorf("%s: %w", in.ID, err)
+		}
+		if changed {
+			if err := recordShipped(m, in, out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

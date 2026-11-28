@@ -29,6 +29,7 @@ const (
 	StatusInProgress = "in-progress"
 	StatusVerified   = "verified"
 	StatusShipped    = "shipped"
+	StatusApproved   = "approved" // verified and judged; exported for an isolated publish job
 	StatusNeedsHuman = "needs-human"
 
 	SourceHuman = "human"
@@ -39,7 +40,7 @@ const (
 	MetaFile        = "initiative.yaml"
 )
 
-var ValidStatuses = []string{StatusOpen, StatusInProgress, StatusVerified, StatusShipped, StatusNeedsHuman}
+var ValidStatuses = []string{StatusOpen, StatusInProgress, StatusVerified, StatusApproved, StatusShipped, StatusNeedsHuman}
 
 // Accept is a deterministic acceptance command: it must exit 0 in the project before the
 // gate opens. Fuzz findings get their reproduction here, so a fix is proven, not claimed.
@@ -70,6 +71,9 @@ type Initiative struct {
 	Reopened int               `yaml:"reopened,omitempty" json:"reopened,omitempty"`
 	Created  time.Time         `yaml:"created" json:"created"`
 	PRs      map[string]string `yaml:"prs,omitempty" json:"prs,omitempty"`
+	// SHAs are the approved commits pushed per project; Merge is each PR's merge state.
+	SHAs  map[string]string `yaml:"shas,omitempty" json:"shas,omitempty"`
+	Merge map[string]string `yaml:"merge,omitempty" json:"merge,omitempty"`
 
 	Dir string `yaml:"-" json:"-"`
 }
@@ -225,8 +229,13 @@ func (i *Initiative) spec() spec {
 // what is committed in the meta-repo (HEAD). Editing them through any tool, or a reopen/lock
 // a human has not committed, keeps the gate closed.
 func (i *Initiative) SpecCommitted(root string) error {
+	return i.SpecCommittedAt(root, "HEAD")
+}
+
+// SpecCommittedAt is SpecCommitted against any revision of the meta-repo (e.g. "@{u}").
+func (i *Initiative) SpecCommittedAt(root, rev string) error {
 	show := func(rel string) (string, bool) {
-		r := run.Git(run.Opts{Dir: root}, "show", "HEAD:"+rel)
+		r := run.Git(run.Opts{Dir: root}, "show", rev+":"+rel)
 		return r.Stdout, r.OK()
 	}
 	paths := i.specPaths()
@@ -326,6 +335,23 @@ func List(m *manifest.Manifest) ([]*Initiative, error) {
 // in dependency order: what must be checked and verified before shipping.
 func (i *Initiative) Scope(m *manifest.Manifest) []string {
 	return m.TopoOrder(manifest.Union(i.Projects, m.Dependents(i.Projects)))
+}
+
+// PureDependents are the projects affected by the initiative that it does not change itself:
+// they stay on their base branch. A project that depends on another changed one but is also in
+// the initiative (a compatible change across two repos) is not a pure dependent.
+func (i *Initiative) PureDependents(m *manifest.Manifest) []string {
+	own := map[string]bool{}
+	for _, n := range i.Projects {
+		own[n] = true
+	}
+	var out []string
+	for _, d := range m.Dependents(i.Projects) {
+		if !own[d] {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // CheckFilled rejects untouched templates so a judge never reviews a TODO.

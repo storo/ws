@@ -28,9 +28,10 @@ jobs:
         run: go install "$WS_MODULE"
       - name: Clonar proyectos
         env:
-          # Lectura sobre los repos de los proyectos, solo por entorno (nunca en un gitconfig).
+          # Solo lectura (WS_READ_TOKEN) y solo por entorno (nunca en un gitconfig): este workflow corre sobre
+          # PRs y ejecuta código de los proyectos, así que nunca recibe el token de escritura.
           GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_READ_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: git@github.com:
         run: ws sync
       - name: Autotest de reglas

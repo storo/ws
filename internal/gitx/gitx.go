@@ -67,13 +67,14 @@ func Fetch(dir string) error {
 	return err
 }
 
-// PullFF fast-forwards the current branch if it tracks a remote branch.
-func PullFF(dir string) error {
+// PullFF fast-forwards the current branch if it tracks a remote branch. The bool reports
+// whether there was an upstream to sync with (a local initiative branch has none).
+func PullFF(dir string) (bool, error) {
 	if _, err := git(dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); err != nil {
-		return nil // no upstream: nothing to pull
+		return false, nil
 	}
 	_, err := git(dir, "merge", "--ff-only", "@{u}")
-	return err
+	return true, err
 }
 
 func CurrentBranch(dir string) (string, error) {

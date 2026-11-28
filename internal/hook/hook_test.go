@@ -82,6 +82,16 @@ func TestBashGuardIsPathAware(t *testing.T) {
 		{root, "printf x > projects/api/.git/hooks/pre-commit", true},
 		{api, "git config core.excludesFile /tmp/x", true},
 		{api, "git update-index --assume-unchanged a.go", true},
+		{api, "cd ../.. && echo x > ws.yaml", true},
+		{api, "cd ../../ && rm -f rules/no-x.yaml", true},
+		{api, "pushd .. ; pushd .. ; sed -i s/a/b/ ws.yaml", true},
+		{api, "cd src && go test ./...", false},
+		{api, "cd ../.. && cat ws.yaml", false},
+		{root, "env -u CLAUDECODE ws initiative new x --auto --requirement y", true},
+		{root, "unset CLAUDECODE; ws initiative new x", true},
+		{root, "env -u WS_ROLE ws judge run a", true},
+		{root, "ws publish approved", true},
+		{root, "ws initiative new x --projects api --requirement y", false},
 	}
 	for _, c := range cases {
 		got := pre(t, m, "Bash", c.cwd, map[string]any{"command": c.cmd}) == ExitBlock

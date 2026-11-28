@@ -170,7 +170,9 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 	}
 	if f := failCount(vs); f >= m.Agent.MaxJudgeRounds {
 		in.Status = initiative.StatusNeedsHuman
-		_ = in.Save()
+		if err := in.Save(); err != nil {
+			return "", 0, fmt.Errorf("no se pudo registrar needs-human en %s: %w", in.ID, err)
+		}
 		return "", 0, fmt.Errorf("la iniciativa %s acumuló %d FAIL (máximo %d): se entrega a un humano con los veredictos en %s", in.ID, f, m.Agent.MaxJudgeRounds, in.VerdictsDir())
 	}
 	round := len(vs) + 1
@@ -194,6 +196,12 @@ func Packet(m *manifest.Manifest, in *initiative.Initiative) (string, int, error
 			return "", 0, err
 		} else if dirty {
 			return "", 0, fmt.Errorf("%s tiene cambios sin commitear: lo juzgado debe ser exactamente lo que se mergea (ws initiative commit %s)", name, in.ID)
+		}
+		// Dependents of the initiative stay on their base branch; its own projects must be on its branch.
+		if cur, err := gitx.CurrentBranch(dir); err != nil {
+			return "", 0, err
+		} else if cur != in.Branch && containsStr(in.Projects, name) {
+			return "", 0, fmt.Errorf("%s está en la rama %q y la iniciativa %s es de %q: juzgaría el diff de otro trabajo y gastaría una ronda (ws initiative start %s)", name, cur, in.ID, in.Branch, in.ID)
 		}
 		base, err := gitx.BaseRef(dir, p.Branch)
 		if err != nil {
@@ -482,4 +490,13 @@ func Reopen(in *initiative.Initiative) (int, error) {
 	in.Status = initiative.StatusInProgress
 	in.Reopened++ // spec change: the gate stays closed until a human commits the reopen
 	return len(vs), in.Save()
+}
+
+func containsStr(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }

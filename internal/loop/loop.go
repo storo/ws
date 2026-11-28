@@ -29,7 +29,10 @@ type Options struct {
 	NoFuzz     bool
 	AutoMerge  bool
 	DryRunShip bool
-	Only       []string // initiative ids; empty = every auto initiative open/in-progress
+	// ExportDir exports approvals for an isolated publish job instead of pushing, so the job
+	// running agents never holds the write token.
+	ExportDir string
+	Only      []string // initiative ids; empty = every auto initiative open/in-progress
 }
 
 type Outcome struct {
@@ -87,6 +90,15 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 		if len(want) == 0 && (!in.Auto || (in.Status != initiative.StatusOpen && in.Status != initiative.StatusInProgress)) {
 			continue
 		}
+		// Only ws fuzz (this process) or a human who pushed the spec to the meta-repo upstream
+		// decides what the loop implements and merges unattended: an initiative created and
+		// committed locally (e.g. by an agent) is not enough.
+		if in.Source != initiative.SourceFuzz {
+			if err := in.SpecCommittedAt(m.Root, "@{u}"); err != nil {
+				fmt.Fprintf(out, "• %s: se omite, la especificación no está en el upstream del meta-repo (un humano debe pushearla): %v\n", in.ID, err)
+				continue
+			}
+		}
 		fmt.Fprintf(out, "\n=== %s: %s ===\n", in.ID, in.Title)
 		oc := process(m, in, o, out)
 		outcomes = append(outcomes, oc)
@@ -95,13 +107,21 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 	if len(outcomes) == 0 {
 		fmt.Fprintln(out, "(no hay iniciativas automáticas pendientes)")
 	}
+	if o.ExportDir != "" {
+		// Records of every initiative (new fuzz findings, needs-human) travel to the publish job.
+		if err := gate.ExportRecords(m, o.ExportDir); err != nil {
+			return outcomes, err
+		}
+	}
 	return outcomes, nil
 }
 
 func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.Writer) Outcome {
 	result := func(status, detail string) Outcome {
 		in.Status = status
-		_ = in.Save()
+		if err := in.Save(); err != nil {
+			detail += " (¡y no se pudo guardar el estado: " + err.Error() + "!)"
+		}
 		return Outcome{ID: in.ID, Status: status, Detail: detail}
 	}
 	if err := in.CheckRequirement(); err != nil {
@@ -155,11 +175,14 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 		}
 	}
 	// A PASS verdict against a dirty tree is impossible here: commitScope ran before the packet.
-	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip, VerifiedAndJudgedInProcess: true}, out); err != nil {
+	if err := gate.Ship(m, in, gate.ShipOptions{AutoMerge: o.AutoMerge, DryRun: o.DryRunShip, ExportDir: o.ExportDir, VerifiedAndJudgedInProcess: true}, out); err != nil {
 		return result(initiative.StatusNeedsHuman, err.Error())
 	}
 	if o.DryRunShip {
 		return Outcome{ID: in.ID, Status: in.Status, Detail: "gate abierto (dry-run, sin PRs)"}
+	}
+	if o.ExportDir != "" {
+		return Outcome{ID: in.ID, Status: initiative.StatusApproved, Detail: "aprobada y exportada en " + o.ExportDir + " (ws publish)"}
 	}
 	return Outcome{ID: in.ID, Status: initiative.StatusShipped, Detail: fmt.Sprintf("PRs: %v", in.PRs)}
 }
@@ -196,7 +219,7 @@ func Start(m *manifest.Manifest, in *initiative.Initiative) error {
 		}
 	}
 	// Dependents are verified against what will be merged: their clean base branch.
-	for _, name := range m.Dependents(in.Projects) {
+	for _, name := range in.PureDependents(m) {
 		p, _ := m.Project(name)
 		dir := m.Dir(p)
 		if !gitx.IsRepo(dir) {
@@ -274,7 +297,7 @@ func implementerPrompt(m *manifest.Manifest, in *initiative.Initiative, feedback
 	fmt.Fprintf(&b, "Iniciativa: %s — %s\n", in.ID, in.Title)
 	fmt.Fprintf(&b, "Requerimiento verbatim: %s\n", rel(m.Root, in.RequirementPath()))
 	fmt.Fprintf(&b, "Proyectos (rama %s ya creada): %s\n", in.Branch, strings.Join(in.Projects, ", "))
-	if deps := m.Dependents(in.Projects); len(deps) > 0 {
+	if deps := in.PureDependents(m); len(deps) > 0 {
 		fmt.Fprintf(&b, "Dependientes que no debes romper: %s\n", strings.Join(deps, ", "))
 	}
 	fmt.Fprintf(&b, "\nAntes de terminar deben pasar: `ws check --initiative %s` y `ws verify %s`.\n", in.ID, in.ID)

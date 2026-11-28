@@ -30,14 +30,24 @@ func Sync(m *manifest.Manifest, only []string, out io.Writer) error {
 			failed = append(failed, p.Name)
 			continue
 		}
-		dirty, _ := gitx.Dirty(dir)
+		dirty, err := gitx.Dirty(dir)
+		if err != nil {
+			fmt.Fprintf(out, "✗ %s: no se pudo leer el estado git: %v\n", p.Name, err)
+			failed = append(failed, p.Name)
+			continue
+		}
 		if dirty {
 			fmt.Fprintf(out, "• %s: fetch ok (cambios locales, no se hace pull)\n", p.Name)
 			continue
 		}
-		if err := gitx.PullFF(dir); err != nil {
+		synced, err := gitx.PullFF(dir)
+		if err != nil {
 			fmt.Fprintf(out, "✗ %s: pull --ff-only: %v\n", p.Name, err)
 			failed = append(failed, p.Name)
+			continue
+		}
+		if !synced {
+			fmt.Fprintf(out, "• %s: fetch ok, la rama actual no tiene upstream (nada que sincronizar)\n", p.Name)
 			continue
 		}
 		fmt.Fprintf(out, "✓ %s: al día\n", p.Name)
