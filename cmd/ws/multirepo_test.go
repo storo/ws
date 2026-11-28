@@ -273,6 +273,7 @@ func TestPublishRejectsTamperedApprovals(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(approved, "initiative", "requirement.md"), origReq, 0o644))
 		must(t, os.WriteFile(filepath.Join(approved, "initiative", "initiative.yaml"), origYAML, 0o644))
 		must(t, os.WriteFile(filepath.Join(approved, "approval.json"), origAP, 0o644))
+		reopenInitiative(t, e, id)
 	}
 	must(t, os.Rename(filepath.Join(e.dir, "projects"), filepath.Join(e.root, "projects.gone")))
 
@@ -300,10 +301,12 @@ func TestPublishRejectsTamperedApprovals(t *testing.T) {
 	// 3. an initiative id that escapes the initiatives directory
 	must(t, os.MkdirAll(filepath.Join(exp, "_initiatives", "..x"), 0o755))
 	contains(t, e.wsOK("publish", exp), "sin autenticar")
+	reopenInitiative(t, e, id)
 
 	// 4. requirement of an initiative already in the meta-repo cannot be rewritten
 	must(t, os.WriteFile(filepath.Join(approved, "initiative", "requirement.md"), []byte("# otro requerimiento\n"), 0o644))
 	e.wsOK("publish", exp) // ignored: unauthenticated records never change the committed requirement
+	reopenInitiative(t, e, id)
 	if b, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "requirement.md")); string(b) != string(origReq) {
 		t.Fatalf("an unauthenticated artifact changed the committed requirement: %q", b)
 	}
@@ -1091,6 +1094,7 @@ func TestRetryReconcilesAPRMergedOnGitHub(t *testing.T) {
 		t.Fatalf("setup: expected 2 PRs created, got %d", before)
 	}
 	must(t, os.WriteFile(filepath.Join(e.root, "state-acme-lib"), []byte("MERGED\n"), 0o644))
+	reopenInitiative(t, e, id)
 	out := e.wsOK("publish", exp)
 	contains(t, out, "lib: ya mergeado")
 	if after := strings.Count(ghLog(e), "gh pr create"); after != before {
@@ -1213,8 +1217,14 @@ func TestLoopFuzzesProjectsClonedByTheLoopItself(t *testing.T) {
 
 // What a human decided in the meta-repo while evaluate ran wins over the signed approval.
 func TestPublishRefusesWhatAHumanMovedOrChangedAfterEvaluate(t *testing.T) {
-	const key = "k-human"
-	t.Setenv("WS_APPROVAL_KEY", key)
+	t.Run("signed", func(t *testing.T) { humanDecisionWins(t, true) })
+	t.Run("unsigned", func(t *testing.T) { humanDecisionWins(t, false) })
+}
+
+func humanDecisionWins(t *testing.T, signed bool) {
+	if signed {
+		t.Setenv("WS_APPROVAL_KEY", "k-human")
+	}
 	e, id := crossEnv(t)
 	e.commitMeta("committed")
 	exp := filepath.Join(e.root, "approved")
@@ -1239,4 +1249,24 @@ func TestPublishRefusesWhatAHumanMovedOrChangedAfterEvaluate(t *testing.T) {
 	}
 	must(t, os.WriteFile(yamlPath, []byte(changed), 0o644))
 	contains(t, e.wsFail("publish", exp), "cambió desde que se evaluó")
+
+	// 3. neither verdicts nor evidence from the artifact are written over a decided initiative
+	must(t, os.WriteFile(yamlPath, []byte(moved), 0o644))
+	planted := filepath.Join(exp, id, "initiative", "evidence", "planted.txt")
+	must(t, os.MkdirAll(filepath.Dir(planted), 0o755))
+	must(t, os.WriteFile(planted, []byte("x"), 0o644))
+	_, _ = e.ws("", "publish", exp)
+	if _, err := os.Stat(filepath.Join(e.dir, "initiatives", id, "evidence", "planted.txt")); err == nil {
+		t.Fatal("evidence from the artifact was written over a needs-human initiative")
+	}
+}
+
+// reopenInitiative simulates a retry of an approval whose first publication did not finish:
+// the committed initiative is back in-progress (a shipped one is refused on purpose).
+func reopenInitiative(t *testing.T, e *env, id string) {
+	t.Helper()
+	p := filepath.Join(e.dir, "initiatives", id, "initiative.yaml")
+	raw, err := os.ReadFile(p)
+	must(t, err)
+	must(t, os.WriteFile(p, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: in-progress")), 0o644))
 }

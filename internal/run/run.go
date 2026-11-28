@@ -217,7 +217,7 @@ var agentKeep = regexp.MustCompile(`(?i)^(ANTHROPIC_[A-Z0-9_]*|CLAUDE_CODE_USE_[
 // agentDrop are credentials (push/merge tokens, git credential config) and parent-session
 // markers. Removing CLAUDECODE also lets a nested `claude -p` start instead of refusing or
 // hanging when /judge runs inside a Claude Code session.
-var agentDrop = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|APPROVAL_KEY|_PAT$|^PAT$|_JWT|JWT$|AUTH|COOKIE|SESSION_KEY|_KEY$|^DOCKER_CONFIG$|^GIT_CONFIG_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$|^GH_|^GITHUB_|^CLAUDECODE$|^CLAUDE_CODE_ENTRYPOINT$|^CLAUDE_CODE_SSE_PORT$|^CLAUDE_CODE_SESSION)`)
+var agentDrop = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|APPROVAL_KEY|PAT$|JWT|AUTH|COOKIE|SESSION_KEY|KEY$|^KEY_|_KEY_|PASS$|_PASS_|^PASS_|^DOCKER_CONFIG$|^GIT_CONFIG_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$|^GH_|^GITHUB_|^CLAUDECODE$|^CLAUDE_CODE_ENTRYPOINT$|^CLAUDE_CODE_SSE_PORT$|^CLAUDE_CODE_SESSION)`)
 
 // AgentEnviron filters an environment for a coding agent: no merge/push credentials, no
 // git credential config, no parent agent-session markers.

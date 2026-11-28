@@ -688,37 +688,29 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, signed bool, out io.Writer) error {
 	// The initiative record travels with the approval; the repositories, branches and the
 	// dependency graph come from this job's own committed ws.yaml, never from the approval.
-	if signed {
-		// Even a signed approval cannot create or rewrite a specification: the signature proves the
-		// record passed through ws, not that project code did not shape it. Only verdicts,
-		// evidence and a bounded status are taken, and only for an initiative already committed.
-		prev, perr := initiative.Load(m, ap.Initiative)
-		if perr != nil {
-			return fmt.Errorf("la iniciativa %s no está commiteada en el meta-repo: una aprobación no puede crearla (un humano la crea, o mergea el PR de propuesta): %w", ap.Initiative, perr)
-		}
-		// What a human decided in the meta-repo while evaluate ran wins over the artifact.
-		if prev.Status == initiative.StatusNeedsHuman || prev.Status == initiative.StatusShipped {
-			return fmt.Errorf("la iniciativa está en %s en el meta-repo: un humano debe reabrirla antes de publicar", prev.Status)
-		}
-		cur, herr := prev.RequirementHash()
-		if herr != nil {
-			return herr
-		}
-		if ap.Spec == "" || ap.Spec != cur {
-			return fmt.Errorf("la especificación commiteada (requerimiento o criterios de aceptación) cambió desde que se evaluó: los veredictos no corresponden a ella; hay que volver a evaluar")
-		}
-		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), prev); err != nil {
-			return err
-		}
-	}
-	// An unauthenticated artifact can neither create nor change an initiative: it can only
-	// publish one that is already committed in the meta-repo.
+	// Neither a signed nor an unsigned approval can create an initiative: it must already be
+	// committed in the meta-repo (a human creates it, or merges the proposal PR).
 	in, err := initiative.Load(m, ap.Initiative)
 	if err != nil {
-		if !signed {
-			return fmt.Errorf("la iniciativa no existe en el meta-repo y una aprobación sin firmar no puede crearla: %w", err)
+		return fmt.Errorf("la iniciativa %s no está commiteada en el meta-repo: una aprobación no puede crearla (un humano la crea, o mergea el PR de propuesta): %w", ap.Initiative, err)
+	}
+	// What a human decided in the meta-repo while evaluate ran wins over any artifact.
+	if in.Status == initiative.StatusNeedsHuman || in.Status == initiative.StatusShipped {
+		return fmt.Errorf("la iniciativa está en %s en el meta-repo: un humano debe reabrirla antes de publicar", in.Status)
+	}
+	cur, herr := in.RequirementHash()
+	if herr != nil {
+		return herr
+	}
+	if ap.Spec == "" || ap.Spec != cur {
+		return fmt.Errorf("la especificación commiteada (requerimiento o criterios de aceptación) cambió desde que se evaluó: los veredictos no corresponden a ella; hay que volver a evaluar")
+	}
+	if signed {
+		// Even a signed approval cannot rewrite a specification: only verdicts, evidence and a
+		// bounded status are taken.
+		if err := mergeRecordState(m, filepath.Join(apDir, "initiative"), in); err != nil {
+			return err
 		}
-		return err
 	}
 	// Nothing about where to push comes from the artifact: the branch is always ws/<id>.
 	if in.Branch != "ws/"+in.ID {
@@ -1003,6 +995,23 @@ var artifactStatuses = map[string]bool{
 // a status inside artifactStatuses. The specification (requirement, accept, projects, source,
 // auto, dedupe key...) and the publication state stay exactly as committed.
 func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Initiative) error {
+	// Nothing at all is taken for an initiative a human decided on (needs-human) or that already
+	// shipped, nor for a record whose specification is not the committed one.
+	if prev.Status == initiative.StatusShipped || prev.Status == initiative.StatusNeedsHuman {
+		return nil
+	}
+	art, err := initiative.LoadAt(m, recDir, prev.ID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto es ilegible, se ignora: %v\n", prev.ID, err)
+		return nil
+	}
+	if ah, e1 := art.RequirementHash(); e1 != nil {
+		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto no tiene requerimiento legible, se ignora: %v\n", prev.ID, e1)
+		return nil
+	} else if ph, e2 := prev.RequirementHash(); e2 != nil || ah != ph {
+		fmt.Fprintf(os.Stderr, "! %s: la especificación del artefacto no es la commiteada, se ignora su registro\n", prev.ID)
+		return nil
+	}
 	for _, sub := range []string{"verdicts", "evidence"} {
 		from := filepath.Join(recDir, sub)
 		if st, err := os.Stat(from); err != nil || !st.IsDir() {
@@ -1011,14 +1020,6 @@ func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Init
 		if err := copyTree(from, filepath.Join(prev.Dir, sub)); err != nil {
 			return err
 		}
-	}
-	art, err := initiative.LoadAt(m, recDir, prev.ID)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto es ilegible, se ignora su estado: %v\n", prev.ID, err)
-		return nil
-	}
-	if prev.Status == initiative.StatusShipped || prev.Status == initiative.StatusNeedsHuman {
-		return nil
 	}
 	if artifactStatuses[art.Status] && art.Status != prev.Status {
 		prev.Status = art.Status

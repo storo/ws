@@ -175,3 +175,9 @@ go test -race ./...
 - `ws publish` rechaza una aprobación firmada si un humano movió la iniciativa a `needs-human`/`shipped` en el meta-repo, o si su especificación (requerimiento + criterios de aceptación) ya no coincide con el hash que se evaluó (`Approval.Spec`).
 - El fuzz del loop se calcula después del sync: un checkout fresco también corre los fuzzers.
 - El filtro de entorno del código del proyecto sigue siendo una lista de nombres denegados (ahora incluye `*_PAT`, `*_JWT`, `AUTH`, `COOKIE`, `*_KEY`), no una allow-list: un secreto con un nombre inusual puede llegar al código del proyecto. Mitigación fuerte: no exponer secretos al job `evaluate`.
+
+### Ciclo 8
+
+- Los chequeos de `publish` (la iniciativa debe estar commiteada; no se publica una en `needs-human`/`shipped`; la spec commiteada debe coincidir con el hash evaluado) corren también para artefactos sin firmar (`WS_ALLOW_UNSIGNED=1`).
+- `mergeRecordState` no escribe nada (ni veredictos ni evidencia) sobre una iniciativa `needs-human`/`shipped` ni si la spec del registro no es la commiteada.
+- El filtro de entorno del código del proyecto cubre además `KEY` a secas, `*_PASS`, `*PAT`, `*JWT`, `*AUTH*`; sigue siendo una lista de nombres.
