@@ -284,3 +284,20 @@ func CommitsAhead(dir, ref string) (int, error) {
 	_, err = fmt.Sscanf(strings.TrimSpace(out), "%d", &n)
 	return n, err
 }
+
+// OriginURL returns the configured URL of origin exactly as written in the repository config
+// (url.<base>.insteadOf rewrites are not applied).
+func OriginURL(dir string) (string, error) {
+	out, err := git(dir, "config", "--get", "remote.origin.url")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// SameRef reports whether two refs resolve to the same commit.
+func SameRef(dir, a, b string) bool {
+	x, err1 := git(dir, "rev-parse", a)
+	y, err2 := git(dir, "rev-parse", b)
+	return err1 == nil && err2 == nil && strings.TrimSpace(x) == strings.TrimSpace(y)
+}

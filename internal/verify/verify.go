@@ -254,7 +254,7 @@ func runProjectAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.P
 			stepEnv[k] = val
 		}
 		fmt.Fprintf(out, "· %s: verify %s (%s)\n", p.Name, s.Name, s.Run)
-		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, AgentEnv: true, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
+		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, ProjectEnv: true, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
 		if err := os.WriteFile(filepath.Join(stepDir, "output.log"), []byte(r.Output), 0o644); err != nil {
 			fail("no se pudo escribir output.log de %s: %v", s.Name, err)
 			return ev
@@ -446,7 +446,7 @@ func RunWithAppAt(m *manifest.Manifest, p *manifest.Project, dir, line string, e
 	for k, val := range extra {
 		env[k] = val
 	}
-	r := run.Shell(line, run.Opts{Dir: dir, Env: env, AgentEnv: true, Timeout: timeout})
+	r := run.Shell(line, run.Opts{Dir: dir, Env: env, ProjectEnv: true, Timeout: timeout})
 	if srv.exited() {
 		log, _ := os.ReadFile(filepath.Join(tmp, "server.log"))
 		r.Output += "\n\nws: la app terminó durante la ejecución (server.log):\n" + run.Tail(string(log), 30)
@@ -490,7 +490,7 @@ func startServer(line, dir string, env map[string]string, logPath string) (*serv
 	}
 	c := run.ShellCommand(context.Background(), line)
 	c.Dir = dir
-	c.Env = run.AgentMergeEnv(env) // the app is code an agent may have written: no credentials
+	c.Env = run.ProjectMergeEnv(env) // the app is code an agent may have written: no credentials
 	c.Stdout = logf
 	c.Stderr = logf
 	run.Detach(c)

@@ -72,6 +72,7 @@ const AllowUnsignedEnv = "WS_ALLOW_UNSIGNED"
 const (
 	MergeAuto    = "auto"    // auto-merge enabled, bound to the approved SHA
 	MergeWaiting = "waiting" // auto-merge waits until the PRs it depends on are merged
+	MergePending = "pending" // PR opened, merge decision not made yet (progress saved before enabling merges)
 	MergeManual  = "manual"  // human review: no evidence, no required checks, or auto-merge off
 	MergeMerged  = "merged"
 	MergeBlocked = "blocked" // a PR it depends on was closed without merging
@@ -96,6 +97,9 @@ type Approval struct {
 	AutoMerge  bool      `json:"auto_merge"`
 	Approved   time.Time `json:"approved"`
 	Targets    []Target  `json:"targets"`
+	// Record is the digest of the exported initiative record: the signature of approval.json
+	// therefore authenticates the record that travels next to it.
+	Record string `json:"record,omitempty"`
 }
 
 func slugOf(repo string) string {
@@ -262,6 +266,10 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		// Reuse only an OPEN PR: a closed or merged one for the same branch must not be adopted.
 		if r := gh(t, "pr", "view", t.Branch, "--json", "state,url", "--jq", `.state + " " + .url`); r.OK() {
 			if st, u, ok := strings.Cut(strings.TrimSpace(r.Stdout), " "); ok && st == "OPEN" {
+				// the PR must target the recorded base branch of this project
+				if b := gh(t, "pr", "view", u, "--json", "baseRefName", "--jq", ".baseRefName"); b.OK() && strings.TrimSpace(b.Stdout) != "" && strings.TrimSpace(b.Stdout) != t.Base {
+					return fmt.Errorf("%s: el PR abierto %s apunta a %q y esta publicación va a %q: ciérralo o corrígelo antes de reintentar", t.Name, u, strings.TrimSpace(b.Stdout), t.Base)
+				}
 				url = u
 			}
 		}
@@ -301,9 +309,22 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	}
 	in.Merge = map[string]string{}
 	in.Evidence = map[string]bool{}
+	in.Deps = map[string][]string{}
+	in.Bases = map[string]string{}
+	in.Slugs = map[string]string{}
 	for _, t := range targets {
 		in.SHAs[t.Name] = t.SHA
 		in.Evidence[t.Name] = t.Evidence
+		in.Deps[t.Name] = t.Deps
+		in.Bases[t.Name] = t.Base
+		in.Slugs[t.Name] = t.Slug
+		in.Merge[t.Name] = MergePending
+	}
+	// Progress is saved BEFORE any merge is enabled: if enabling fails half way, or the job dies,
+	// the record already says which PRs exist, for which SHA and base, so a retry reconciles
+	// with GitHub instead of starting blind.
+	if err := in.Save(); err != nil {
+		return fmt.Errorf("no se pudo guardar el progreso de la publicación: %w", err)
 	}
 	var enabled []Target
 	for _, t := range targets {
@@ -326,7 +347,7 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 				}
 				in.Merge[t.Name] = MergeManual
 				for _, rest := range targets {
-					if _, ok := in.Merge[rest.Name]; !ok {
+					if st := in.Merge[rest.Name]; st == "" || st == MergePending {
 						in.Merge[rest.Name] = MergeManual
 					}
 				}
@@ -339,6 +360,9 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 				enabled = append(enabled, t)
 			}
 			in.Merge[t.Name] = state
+			if serr := in.Save(); serr != nil {
+				return fmt.Errorf("%s: auto-merge ya activado pero no se pudo guardar el registro: %w", t.Name, serr)
+			}
 		}
 	}
 	return nil
@@ -356,6 +380,16 @@ func targetsFromRecord(m *manifest.Manifest, in *initiative.Initiative) []Target
 		// Evidence was decided once, by the job that opened the PRs, and recorded; --continue
 		// never recomputes it from the initiative's own (artifact-supplied) acceptance list.
 		t := Target{Name: name, Base: p.Branch, Branch: in.Branch, SHA: in.SHAs[name], Deps: depsWithin(m, name, set), Evidence: in.Evidence[name], Slug: slugOf(p.Repo)}
+		// What was recorded when the PRs were opened wins over today's manifest.
+		if b := in.Bases[name]; b != "" {
+			t.Base = b
+		}
+		if sl := in.Slugs[name]; sl != "" {
+			t.Slug = sl
+		}
+		if d, ok := in.Deps[name]; ok {
+			t.Deps = d
+		}
 		if gitx.IsRepo(m.Dir(p)) {
 			t.Dir = m.Dir(p)
 		}
@@ -380,12 +414,24 @@ func Continue(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) (b
 	}
 	targets := targetsFromRecord(m, in)
 	state := func(t Target) string {
-		r := gh(t, "pr", "view", in.PRs[t.Name], "--json", "state", "--jq", ".state")
+		r := gh(t, "pr", "view", in.PRs[t.Name], "--json", "state,headRefOid,baseRefName", "--jq", `.state + " " + .headRefOid + " " + .baseRefName`)
 		if !r.OK() {
 			fmt.Fprintf(out, "! %s: no se pudo leer el estado del PR %s (gh): %s\n", t.Name, in.PRs[t.Name], strings.TrimSpace(r.Output))
 			return ""
 		}
-		return strings.TrimSpace(r.Stdout)
+		f := strings.Fields(r.Stdout)
+		if len(f) != 3 {
+			fmt.Fprintf(out, "! %s: respuesta inesperada de gh para %s: %q\n", t.Name, in.PRs[t.Name], strings.TrimSpace(r.Stdout))
+			return ""
+		}
+		// Only the PR that carries the approved SHA into the recorded base counts as the
+		// prerequisite: something else merged under the same URL (another head, another base)
+		// must not unlock its dependents.
+		if f[0] == "MERGED" && (f[1] != t.SHA || f[2] != t.Base) {
+			fmt.Fprintf(out, "! %s: el PR %s está mergeado pero con %s sobre %s, no con el SHA aprobado %s sobre %s\n", t.Name, in.PRs[t.Name], short(f[1]), f[2], short(t.SHA), t.Base)
+			return "CLOSED"
+		}
+		return f[0]
 	}
 	changed := false
 	byName := map[string]Target{}
@@ -477,7 +523,14 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 			return fmt.Errorf("%s: git bundle: %s", t.Name, strings.TrimSpace(r.Output))
 		}
 	}
-	ap := Approval{Initiative: in.ID, Title: in.Title, AutoMerge: autoMerge, Approved: time.Now().UTC(), Targets: targets}
+	if err := copyTree(in.Dir, filepath.Join(dst, "initiative")); err != nil {
+		return err
+	}
+	digest, err := treeDigest(filepath.Join(dst, "initiative"))
+	if err != nil {
+		return err
+	}
+	ap := Approval{Initiative: in.ID, Title: in.Title, AutoMerge: autoMerge, Approved: time.Now().UTC(), Targets: targets, Record: digest}
 	b, _ := json.MarshalIndent(ap, "", "  ")
 	if err := os.WriteFile(filepath.Join(dst, "approval.json"), b, 0o644); err != nil {
 		return err
@@ -488,9 +541,6 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 		}
 	} else {
 		fmt.Fprintf(out, "• %s no está definido: la aprobación sale sin firmar y ws publish no activará auto-merge con ella\n", ApprovalKeyEnv)
-	}
-	if err := copyTree(in.Dir, filepath.Join(dst, "initiative")); err != nil {
-		return err
 	}
 	fmt.Fprintf(out, "✓ aprobación exportada en %s (%d proyecto(s)); publícala con `ws publish %s` en un job con el token de escritura\n", dst, len(targets), dir)
 	return nil
@@ -503,6 +553,7 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 // checks, in dependency order). The project's own CI, required by branch protection, is the
 // deterministic gate for code this job never runs.
 func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) error {
+	// Nothing is written to the meta-repo before the artifact is authenticated.
 	if err := importRecords(m, dir, out); err != nil {
 		return err
 	}
@@ -539,6 +590,7 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		if verr != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, verr))
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, verr)
+			reopenAfterFailedPublish(m, ap.Initiative, out)
 			continue
 		}
 		merge := autoMerge
@@ -546,7 +598,16 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 			fmt.Fprintf(out, "• %s: aprobación sin firmar (o job sin %s): los PRs se abren sin auto-merge, para revisión humana\n", ap.Initiative, ApprovalKeyEnv)
 			merge = false
 		}
-		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, out); err != nil {
+		if signed {
+			if d, derr := treeDigest(filepath.Join(dir, e.Name(), "initiative")); derr != nil || d != ap.Record {
+				err := fmt.Errorf("el registro de la iniciativa no coincide con el firmado en la aprobación")
+				failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
+				fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
+				reopenAfterFailedPublish(m, ap.Initiative, out)
+				continue
+			}
+		}
+		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, signed, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
 			reopenAfterFailedPublish(m, ap.Initiative, out)
@@ -560,15 +621,26 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 	return errors.Join(failures...)
 }
 
-func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge bool, out io.Writer) error {
+func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, signed bool, out io.Writer) error {
 	// The initiative record travels with the approval; the repositories, branches and the
 	// dependency graph come from this job's own committed ws.yaml, never from the approval.
 	dst := filepath.Join(initiative.Root(m), ap.Initiative)
-	if err := copyRecord(filepath.Join(apDir, "initiative"), dst); err != nil {
-		return err
+	if signed {
+		prev, _ := initiative.Load(m, ap.Initiative)
+		if err := copyRecord(filepath.Join(apDir, "initiative"), dst); err != nil {
+			return err
+		}
+		if err := resetPublicationState(m, ap.Initiative, prev); err != nil {
+			return err
+		}
 	}
+	// An unauthenticated artifact can neither create nor change an initiative: it can only
+	// publish one that is already committed in the meta-repo.
 	in, err := initiative.Load(m, ap.Initiative)
 	if err != nil {
+		if !signed {
+			return fmt.Errorf("la iniciativa no existe en el meta-repo y una aprobación sin firmar no puede crearla: %w", err)
+		}
 		return err
 	}
 	// Nothing about where to push comes from the artifact: the branch is always ws/<id>.
@@ -734,7 +806,48 @@ func ExportRecords(m *manifest.Manifest, dir string) error {
 	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
-	return copyTree(src, dst)
+	if err := copyTree(src, dst); err != nil {
+		return err
+	}
+	digest, err := treeDigest(dst)
+	if err != nil {
+		return err
+	}
+	sigPath := filepath.Join(dir, "_initiatives.sig")
+	os.Remove(sigPath)
+	if sig, ok := signApproval([]byte(digest)); ok {
+		return os.WriteFile(sigPath, []byte(sig), 0o644)
+	}
+	return nil
+}
+
+// treeDigest is a content digest of the regular files under dir (relative names included).
+func treeDigest(dir string) (string, error) {
+	var files []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			rel, _ := filepath.Rel(dir, p)
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f)))
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", f, len(b))
+		h.Write(b)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // importRecords brings exported initiative records into the meta-repo and commits them.
@@ -742,6 +855,21 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 	src := filepath.Join(dir, "_initiatives")
 	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	// The records come from the job that ran agents and project code: they are imported only if
+	// their digest carries a valid signature, and checked before anything is written.
+	digest, err := treeDigest(src)
+	if err != nil {
+		return err
+	}
+	sigRaw, serr := os.ReadFile(filepath.Join(dir, "_initiatives.sig"))
+	want, ok := signApproval([]byte(digest))
+	switch {
+	case !ok:
+		fmt.Fprintf(out, "• registros de iniciativas sin autenticar (%s no está definido): no se importan\n", ApprovalKeyEnv)
+		return nil
+	case serr != nil || !hmac.Equal([]byte(want), []byte(strings.TrimSpace(string(sigRaw)))):
+		return fmt.Errorf("los registros de iniciativas del artefacto no tienen una firma válida: no se importa nada")
 	}
 	ents, err := os.ReadDir(src)
 	if err != nil {
@@ -825,9 +953,11 @@ func resetPublicationState(m *manifest.Manifest, id string, prev *initiative.Ini
 		return fmt.Errorf("registro importado inválido: %w", err)
 	}
 	in.PRs, in.SHAs, in.Merge, in.Evidence = nil, nil, nil, nil
+	in.Deps, in.Bases, in.Slugs = nil, nil, nil
 	prevShipped := false
 	if prev != nil {
 		in.PRs, in.SHAs, in.Merge, in.Evidence = prev.PRs, prev.SHAs, prev.Merge, prev.Evidence
+		in.Deps, in.Bases, in.Slugs = prev.Deps, prev.Bases, prev.Slugs
 		prevShipped = prev.Status == initiative.StatusShipped
 	}
 	if in.Status == initiative.StatusShipped && !prevShipped {

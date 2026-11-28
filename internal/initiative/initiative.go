@@ -77,6 +77,11 @@ type Initiative struct {
 	// Evidence records, per project, whether its auto-merge was backed by runtime verification
 	// as decided by the job that published it (not by the artifact).
 	Evidence map[string]bool `yaml:"evidence,omitempty" json:"evidence,omitempty"`
+	// Deps, Bases and Slugs freeze, at publish time, the identity of each PR: which repo, which
+	// base branch and which PRs it waits for. --continue uses these, not the manifest of the day.
+	Deps  map[string][]string `yaml:"deps,omitempty" json:"deps,omitempty"`
+	Bases map[string]string   `yaml:"bases,omitempty" json:"bases,omitempty"`
+	Slugs map[string]string   `yaml:"slugs,omitempty" json:"slugs,omitempty"`
 
 	Dir string `yaml:"-" json:"-"`
 }

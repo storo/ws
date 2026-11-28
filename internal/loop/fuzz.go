@@ -110,7 +110,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 					continue
 				}
 			} else {
-				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, AgentEnv: true, Env: map[string]string{"WS_PROJECT": name}})
+				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, ProjectEnv: true, Env: map[string]string{"WS_PROJECT": name}})
 			}
 			if r.OK() {
 				fmt.Fprintf(out, "  ✓ sin fallas\n")

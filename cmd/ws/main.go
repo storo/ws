@@ -166,32 +166,20 @@ func dispatch(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "affected":
 		return cmdAffected(m, rest, stdout)
 	case "check":
-		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
-			return err
-		}
 		return cmdCheck(m, rest, stdout, stderr)
 	case "rule":
 		return cmdRule(m, rest, stdout)
 	case "initiative":
 		return cmdInitiative(m, rest, stdout)
 	case "verify":
-		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
-			return err
-		}
 		return cmdVerify(m, rest, stdout)
 	case "judge":
 		return cmdJudge(m, rest, stdin, stdout, stderr)
 	case "gate":
-		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
-			return err
-		}
 		return cmdGate(m, rest, stdout)
 	case "ship":
 		return cmdShip(m, rest, stdout)
 	case "fuzz":
-		if err := workspace.EnsureSetup(m, nil, stdout); err != nil {
-			return err
-		}
 		return cmdFuzz(m, rest, stdout)
 	case "loop":
 		return cmdLoop(m, rest, stdout)
@@ -475,6 +463,10 @@ func cmdCheck(m *manifest.Manifest, args []string, out, stderr io.Writer) error 
 		scope = m.TopoOrder(projects)
 	default:
 		scope = m.TopoOrder(m.Names())
+	}
+	// Setup only for the projects being checked: another team's broken setup must not block this one.
+	if err := workspace.EnsureSetup(m, scope, out); err != nil {
+		return err
 	}
 	o := check.Options{Projects: scope, Layers: layers, Accept: accept}
 	if *verbose {
@@ -762,6 +754,13 @@ func cmdVerify(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err := workspace.ValidateNames(m, projects); err != nil {
 		return err
 	}
+	setupScope := projects
+	if len(setupScope) == 0 && in != nil {
+		setupScope = in.Scope(m)
+	}
+	if err := workspace.EnsureSetup(m, setupScope, out); err != nil {
+		return err
+	}
 	evs, err := verify.Run(m, in, projects, out)
 	if err != nil {
 		return err
@@ -856,6 +855,9 @@ func cmdGate(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := workspace.EnsureSetup(m, in.Scope(m), out); err != nil {
+		return err
+	}
 	problems := gate.Evaluate(m, in, out)
 	if len(problems) > 0 {
 		fmt.Fprintf(out, "✗ gate cerrado para %s:\n", in.ID)
@@ -921,6 +923,9 @@ func cmdPublish(m *manifest.Manifest, args []string, out io.Writer) error {
 
 func cmdFuzz(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err := workspace.ValidateNames(m, args); err != nil {
+		return err
+	}
+	if err := workspace.EnsureSetup(m, args, out); err != nil {
 		return err
 	}
 	findings, err := loop.Fuzz(m, args, out)

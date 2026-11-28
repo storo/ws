@@ -139,7 +139,7 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				if o.Verbose != nil {
 					fmt.Fprintf(o.Verbose, "· %s: %s (%s)\n", name, c.Name, c.Run)
 				}
-				r := run.Shell(c.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(c.Timeout, defaultCheckTimeout), AgentEnv: true, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
+				r := run.Shell(c.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(c.Timeout, defaultCheckTimeout), ProjectEnv: true, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
 				cr := CheckResult{Name: c.Name, Layer: c.Layer, Command: c.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
 				if r.Err != nil {
 					cr.Error = r.Err.Error()
@@ -167,7 +167,7 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				if a.Server {
 					r, startErr = verify.RunWithAppAt(m, p, dir, a.Run, env, timeout)
 				} else {
-					r = run.Shell(a.Run, run.Opts{Dir: dir, Timeout: timeout, AgentEnv: true, Env: env})
+					r = run.Shell(a.Run, run.Opts{Dir: dir, Timeout: timeout, ProjectEnv: true, Env: env})
 				}
 				cr := CheckResult{Name: "aceptación", Layer: "accept", Command: a.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK() && startErr == nil}
 				if r.Err != nil {

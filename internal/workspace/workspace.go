@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/storo/ws/internal/run"
@@ -30,6 +31,11 @@ func Sync(m *manifest.Manifest, only []string, out io.Writer) error {
 				fmt.Fprintf(out, "✗ %s: %v\n", p.Name, err)
 				failed = append(failed, p.Name)
 			}
+			continue
+		}
+		if origin, oerr := gitx.OriginURL(dir); oerr != nil || normRepo(origin) != normRepo(p.Repo) {
+			fmt.Fprintf(out, "✗ %s: el origin del checkout (%s) no es el repo declarado en ws.yaml (%s); corrígelo con `git -C %s remote set-url origin %s`\n", p.Name, origin, p.Repo, dir, p.Repo)
+			failed = append(failed, p.Name)
 			continue
 		}
 		if err := gitx.Fetch(dir); err != nil {
@@ -93,18 +99,23 @@ func EnsureSetup(m *manifest.Manifest, only []string, out io.Writer) error {
 		if !gd.OK() || gitDir == "" {
 			gitDir = filepath.Join(dir, ".git")
 		}
-		marker := filepath.Join(gitDir, "ws-setup-"+hex.EncodeToString(h.Sum(nil)[:6]))
-		if _, err := os.Stat(marker); err == nil {
+		// One marker holding the fingerprint of the LAST SUCCESSFUL setup. Going lockfile A -> B -> A
+		// must re-run setup for A: a marker per fingerprint would see A's old marker and skip it
+		// while B's dependencies are the ones installed.
+		fp := hex.EncodeToString(h.Sum(nil)[:8])
+		marker := filepath.Join(gitDir, "ws-setup")
+		if cur, err := os.ReadFile(marker); err == nil && strings.TrimSpace(string(cur)) == fp {
 			continue
 		}
+		os.Remove(marker) // a setup that fails half way must not leave the previous fingerprint valid
 		fmt.Fprintf(out, "· %s: setup (%s)\n", name, p.Setup)
-		r := run.Shell(p.Setup, run.Opts{Dir: dir, AgentEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name}})
+		r := run.Shell(p.Setup, run.Opts{Dir: dir, ProjectEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name}})
 		if !r.OK() {
 			fmt.Fprintf(out, "✗ %s: setup falla:\n%s\n", name, run.Tail(r.Output, 20))
 			failed = append(failed, name)
 			continue
 		}
-		if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		if err := os.WriteFile(marker, []byte(fp+"\n"), 0o644); err != nil {
 			fmt.Fprintf(out, "• %s: no se pudo guardar la marca de setup (se repetirá): %v\n", name, err)
 		}
 	}
@@ -229,4 +240,15 @@ func ComputeAffected(m *manifest.Manifest) *Affected {
 		a.Errors = nil
 	}
 	return a
+}
+
+var githubRepo = regexp.MustCompile(`^(?:https://(?:[^@/]+@)?github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$`)
+
+// normRepo makes ssh and https spellings of the same GitHub repository compare equal.
+func normRepo(repo string) string {
+	repo = strings.TrimSpace(repo)
+	if mm := githubRepo.FindStringSubmatch(repo); mm != nil {
+		return "github:" + strings.ToLower(mm[1]+"/"+mm[2])
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(repo, "/"), ".git")
 }

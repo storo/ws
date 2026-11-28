@@ -100,6 +100,9 @@ func Structural(m *manifest.Manifest, in *initiative.Initiative) []string {
 			add("%s: no clonado", name)
 			continue
 		}
+		if msg := originProblem(name, p.Repo, dir); msg != "" {
+			add("%s", msg)
+		}
 		br, err := gitx.CurrentBranch(dir)
 		if err != nil {
 			add("%s: %v", name, err)
@@ -147,6 +150,16 @@ func Structural(m *manifest.Manifest, in *initiative.Initiative) []string {
 		if !gitx.IsRepo(dir) {
 			add("%s (upstream): no clonado (ws sync)", name)
 			continue
+		}
+		if msg := originProblem(name+" (upstream)", p.Repo, dir); msg != "" {
+			add("%s", msg)
+		}
+		// A companion repo is verified at the base branch as it is NOW on the remote, not as the
+		// last sync left it: otherwise the green belongs to a combination nobody will merge.
+		if err := gitx.Fetch(dir); err != nil {
+			add("%s (upstream): no se pudo actualizar desde origin: %v", name, err)
+		} else if ref := "origin/" + p.Branch; gitx.RefExists(dir, ref) && !gitx.SameRef(dir, "HEAD", ref) {
+			add("%s (upstream): está atrasado o distinto de %s: corre ws sync para verificar contra lo que se va a mergear", name, ref)
 		}
 		if br, err := gitx.CurrentBranch(dir); err != nil {
 			add("%s (upstream): %v", name, err)
@@ -464,4 +477,26 @@ func short(s string) string {
 		return s[:10]
 	}
 	return s
+}
+
+// repoKey normalizes a repository reference so ssh and https forms of the same GitHub repo match.
+func repoKey(repo string) string {
+	repo = strings.TrimSpace(repo)
+	if mm := githubRe.FindStringSubmatch(repo); mm != nil {
+		return "github:" + strings.ToLower(mm[1]+"/"+mm[2])
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(repo, "/"), ".git")
+}
+
+// originProblem reports a checkout whose origin is not the repository ws.yaml declares: a ship
+// would push to, and verify against, a different remote than the one the manifest names.
+func originProblem(label, declared, dir string) string {
+	origin, err := gitx.OriginURL(dir)
+	if err != nil {
+		return fmt.Sprintf("%s: no se pudo leer el origin del checkout: %v", label, err)
+	}
+	if repoKey(origin) != repoKey(declared) {
+		return fmt.Sprintf("%s: el origin del checkout (%s) no es el repo declarado en ws.yaml (%s)", label, origin, declared)
+	}
+	return ""
 }

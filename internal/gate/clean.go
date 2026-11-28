@@ -166,7 +166,7 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 			continue
 		}
 		fmt.Fprintf(out, "· %s: setup en checkout limpio (%s)\n", name, p.Setup)
-		r := run.Shell(p.Setup, run.Opts{Dir: clean.Dir(p), AgentEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": tmp}})
+		r := run.Shell(p.Setup, run.Opts{Dir: clean.Dir(p), ProjectEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": tmp}})
 		if !r.OK() {
 			add("%s: setup `%s` falla en el checkout limpio:\n%s", name, p.Setup, indent(run.Tail(r.Output, 20)))
 		}

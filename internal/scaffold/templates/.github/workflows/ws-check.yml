@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 1
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -26,6 +27,14 @@ jobs:
           node-version: 22
       - name: Instalar ws
         run: go install "$WS_MODULE"
+      - name: Resolver repos desde el manifiesto de la rama base (solo PRs)
+        # Un PR puede editar ws.yaml (repos, setup, checks). Con el token de lectura solo se clonan
+        # los repos que ya declara la rama base; el ws.yaml del PR se restaura después para
+        # evaluarlo, y un repo nuevo que añada el PR queda sin clonar y falla el check.
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --depth=1 origin "${{ github.base_ref }}"
+          git checkout FETCH_HEAD -- ws.yaml
       - name: Clonar proyectos
         env:
           # Solo lectura (WS_READ_TOKEN) y solo por entorno (nunca en un gitconfig): este workflow corre sobre
@@ -34,6 +43,9 @@ jobs:
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_READ_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: git@github.com:
         run: ws sync
+      - name: Restaurar el ws.yaml del PR
+        if: github.event_name == 'pull_request'
+        run: git checkout HEAD -- ws.yaml
       - name: Autotest de reglas
         run: ws rule test
       - name: Pirámide (rules + static)

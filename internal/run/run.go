@@ -35,6 +35,10 @@ type Opts struct {
 	// AgentEnv strips credentials and the parent agent session from the inherited
 	// environment (see AgentEnviron). Every coding-agent process ws launches uses it.
 	AgentEnv bool
+	// ProjectEnv is AgentEnv without the coding agent's own model credentials: for project code
+	// (setup, checks, verify, fuzzers, servers) which never needs them. Only the agent and the
+	// judge get ANTHROPIC_* (AgentEnv).
+	ProjectEnv bool
 	// EnvFilter, if set, filters the inherited environment before Env is applied.
 	EnvFilter func([]string) []string
 	Stdin     io.Reader
@@ -140,6 +144,8 @@ func execute(ctx context.Context, cmd *exec.Cmd, line string, o Opts) Result {
 	cmd.Dir = o.Dir
 	if o.AgentEnv {
 		cmd.Env = mergeInto(AgentEnviron(os.Environ()), o.Env)
+	} else if o.ProjectEnv {
+		cmd.Env = mergeInto(ProjectEnviron(os.Environ()), o.Env)
 	} else if o.EnvFilter != nil {
 		cmd.Env = mergeInto(o.EnvFilter(os.Environ()), o.Env)
 	} else {
@@ -212,6 +218,23 @@ func AgentEnviron(env []string) []string {
 		}
 	}
 	return out
+}
+
+// ProjectEnviron is AgentEnviron minus the variables an agent keeps for its own model access.
+func ProjectEnviron(env []string) []string {
+	var out []string
+	for _, kv := range AgentEnviron(env) {
+		k, _, _ := strings.Cut(kv, "=")
+		if !agentKeep.MatchString(k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// ProjectMergeEnv is the project environment overridden by extra.
+func ProjectMergeEnv(extra map[string]string) []string {
+	return mergeInto(ProjectEnviron(os.Environ()), extra)
 }
 
 // AgentMergeEnv is the filtered environment (AgentEnviron) overridden by extra.

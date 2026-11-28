@@ -62,3 +62,19 @@ func TestTail(t *testing.T) {
 		t.Fatalf("Tail short = %q", got)
 	}
 }
+
+func TestProjectEnvironDropsAgentModelCredentials(t *testing.T) {
+	env := []string{"PATH=/bin", "ANTHROPIC_API_KEY=k", "CLAUDE_CODE_OAUTH_TOKEN=t", "GITHUB_TOKEN=g", "HOME=/h", "WS_APPROVAL_KEY=a"}
+	got := strings.Join(ProjectEnviron(env), " ")
+	for _, bad := range []string{"ANTHROPIC", "CLAUDE_CODE", "GITHUB_TOKEN", "WS_APPROVAL_KEY"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("%s leaked to project code: %s", bad, got)
+		}
+	}
+	if !strings.Contains(got, "PATH=/bin") || !strings.Contains(got, "HOME=/h") {
+		t.Fatalf("ordinary variables must survive: %s", got)
+	}
+	if a := strings.Join(AgentEnviron(env), " "); !strings.Contains(a, "ANTHROPIC_API_KEY") {
+		t.Fatalf("the agent keeps its model credentials: %s", a)
+	}
+}

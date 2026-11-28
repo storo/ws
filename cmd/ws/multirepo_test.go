@@ -34,7 +34,13 @@ case "$1 $2" in
   "pr view")
     case "$*" in
       *"--json state,url"*) if [ -f "`+filepath.Join(e.root, "view-")+`$repo" ]; then cat "`+filepath.Join(e.root, "view-")+`$repo"; exit 0; fi; exit 1;;
-      *"--json state"*) cat "`+filepath.Join(e.root, "state-")+`$repo" 2>/dev/null || echo OPEN; exit 0;;
+      *"--json baseRefName"*) cat "`+filepath.Join(e.root, "base-")+`$repo" 2>/dev/null || echo main; exit 0;;
+      *"--json state"*)
+        st="$(cat "`+filepath.Join(e.root, "state-")+`$repo" 2>/dev/null || echo OPEN)"
+        proj="${repo#acme-}"
+        sha="$(cat "`+filepath.Join(e.root, "head-")+`$repo" 2>/dev/null || awk -v r="$proj:" '/^shas:/{f=1;next} /^[a-z]/{f=0} f&&$1==r{print $2}' `+e.dir+`/initiatives/*/initiative.yaml | head -1)"
+        base="$(cat "`+filepath.Join(e.root, "base-")+`$repo" 2>/dev/null || echo main)"
+        echo "$st $sha $base"; exit 0;;
     esac
     exit 1;;
   "pr create") echo "https://example.test/$repo/pull/1";;
@@ -269,7 +275,8 @@ func TestPublishRejectsTamperedApprovals(t *testing.T) {
 		t.Fatalf("test setup: branch line not found in\n%s", origYAML)
 	}
 	must(t, os.WriteFile(filepath.Join(approved, "initiative", "initiative.yaml"), []byte(yaml), 0o644))
-	contains(t, e.wsFail("publish", exp, "--auto-merge"), "no decide dónde se pushea")
+	// an unauthenticated artifact's record is ignored: the committed record decides the branch
+	e.wsOK("publish", exp, "--auto-merge")
 	if got := e.git(libRemote, "rev-parse", "refs/heads/main"); got != baseBefore {
 		t.Fatalf("the base branch must never move: %s -> %s", baseBefore, got)
 	}
@@ -285,11 +292,14 @@ func TestPublishRejectsTamperedApprovals(t *testing.T) {
 
 	// 3. an initiative id that escapes the initiatives directory
 	must(t, os.MkdirAll(filepath.Join(exp, "_initiatives", "..x"), 0o755))
-	contains(t, e.wsOK("publish", exp), "registro ignorado")
+	contains(t, e.wsOK("publish", exp), "sin autenticar")
 
 	// 4. requirement of an initiative already in the meta-repo cannot be rewritten
 	must(t, os.WriteFile(filepath.Join(approved, "initiative", "requirement.md"), []byte("# otro requerimiento\n"), 0o644))
-	contains(t, e.wsFail("publish", exp), "ya existe en el meta-repo")
+	e.wsOK("publish", exp) // ignored: unauthenticated records never change the committed requirement
+	if b, _ := os.ReadFile(filepath.Join(e.dir, "initiatives", id, "requirement.md")); string(b) != string(origReq) {
+		t.Fatalf("an unauthenticated artifact changed the committed requirement: %q", b)
+	}
 	reset()
 
 	// 5. the base moved after approval: the SHA no longer descends from it, so nothing is pushed
@@ -552,6 +562,26 @@ func TestSetupReRunsWhenLockfileChanges(t *testing.T) {
 	if count() != 2 {
 		t.Fatalf("setup must rerun after the lockfile changed, ran %d", count())
 	}
+	// B -> A again: the files installed for B are active, so A must be installed again
+	must(t, os.Remove(filepath.Join(lib, "package-lock.json")))
+	e.wsOK("check")
+	if count() != 3 {
+		t.Fatalf("setup must rerun when going back to the first lockfile state, ran %d", count())
+	}
+}
+
+// ws check --project api must not run (or fail on) the setup of an unrelated project.
+func TestSetupIsScopedToTheCheckedProject(t *testing.T) {
+	e := newEnv(t)
+	good := e.repo("good", map[string]string{"README.md": "g\n"})
+	bad := e.repo("bad", map[string]string{"README.md": "b\n"})
+	e.wsOK("init", ".", "--name", "sc")
+	e.wsOK("project", "add", "good", "--repo", good)
+	e.wsOK("project", "add", "bad", "--repo", bad)
+	e.editManifest("    repo: "+bad, "    repo: "+bad+"\n    setup: exit 1")
+	e.commitMeta("setup")
+	e.wsOK("sync", "good")
+	e.wsOK("check", "--project", "good")
 }
 
 // Findings are declared, never guessed: an undeclared exit 1 (npm missing script, missing go
@@ -695,9 +725,11 @@ func TestContinueUsesRecordedEvidence(t *testing.T) {
 	}
 }
 
-// A record forged in the artifact must not carry PR URLs, SHAs, merge states or evidence into the
-// meta-repo: --continue acts on them with the write token.
-func TestPublishDiscardsForgedPublicationState(t *testing.T) {
+// Records exported by the evaluate job are imported only when their digest carries a valid
+// signature; a forged record is refused before anything is written, and publication state in a
+// signed record is still discarded.
+func TestPublishRefusesForgedRecords(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-rec")
 	e, id := crossEnv(t)
 	exp := filepath.Join(e.root, "approved")
 	e.wsOK("ship", id, "--export", exp)
@@ -707,27 +739,45 @@ func TestPublishDiscardsForgedPublicationState(t *testing.T) {
 title: forged
 projects: [lib]
 branch: ws/evil-1
-status: shipped
-source: agent
+status: open
+source: fuzz
+auto: true
 created: 2026-01-01T00:00:00Z
-prs:
-  lib: https://github.com/victim/other/pull/99
-shas:
-  lib: 1111111111111111111111111111111111111111
-merge:
-  lib: waiting
-evidence:
-  lib: true
+accept:
+  - id: AC1
+    run: echo pwn
 `), 0o644))
 	must(t, os.WriteFile(filepath.Join(forged, "requirement.md"), []byte("# x\n"), 0o644))
-	e.wsOK("publish", exp)
-	b, err := os.ReadFile(filepath.Join(e.dir, "initiatives", "evil-1", "initiative.yaml"))
-	must(t, err)
-	for _, bad := range []string{"victim/other", "1111111", "waiting", "evidence", "status: shipped"} {
-		if strings.Contains(string(b), bad) {
-			t.Fatalf("forged publication state survived (%q):\n%s", bad, b)
-		}
+	// no _initiatives.sig at all, then a wrong one
+	out := e.wsFail("publish", exp)
+	contains(t, out, "firma válida")
+	must(t, os.WriteFile(filepath.Join(exp, "_initiatives.sig"), []byte("deadbeef"), 0o644))
+	contains(t, e.wsFail("publish", exp), "firma válida")
+	if _, err := os.Stat(filepath.Join(e.dir, "initiatives", "evil-1")); err == nil {
+		t.Fatal("a forged record was written to the meta-repo")
 	}
+}
+
+// The record that travels next to an approval is covered by the approval's signature.
+func TestPublishRefusesTamperedSignedRecord(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-rec2")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	req := filepath.Join(exp, id, "initiative", "requirement.md")
+	must(t, os.WriteFile(req, []byte("# otro\n"), 0o644))
+	contains(t, e.wsFail("publish", exp), "no coincide con el firmado")
+}
+
+// Unauthenticated artifacts cannot create initiatives.
+func TestUnsignedArtifactCannotCreateInitiatives(t *testing.T) {
+	e, id := crossEnv(t)
+	t.Setenv("WS_APPROVAL_KEY", "")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	must(t, os.RemoveAll(filepath.Join(e.dir, "initiatives", id)))
+	out := e.wsFail("publish", exp)
+	contains(t, out, "no puede crearla")
 }
 
 // Without WS_APPROVAL_KEY and without an explicit opt-in, an unauthenticated artifact is not published.
@@ -774,4 +824,68 @@ func TestGitInProjectsDoesNotLeakSecrets(t *testing.T) {
 	if strings.Contains(string(b), "super-secret") {
 		t.Fatalf("project git config executed with ws secrets:\n%s", b)
 	}
+}
+
+// Records exported with ExportRecords under the key import cleanly.
+func TestPublishImportsSignedRecords(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-rec3")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	m, err := manifest.Load(e.dir)
+	must(t, err)
+	must(t, gate.ExportRecords(m, exp))
+	if _, err := os.Stat(filepath.Join(exp, "_initiatives.sig")); err != nil {
+		t.Fatalf("records must be signed: %v", err)
+	}
+	out := e.wsOK("publish", exp)
+	if strings.Contains(out, "sin autenticar") || strings.Contains(out, "firma válida") {
+		t.Fatalf("signed records must import: %s", out)
+	}
+}
+
+// A PR that shows MERGED but with another head commit (or another base) is not the approved
+// change: it must not unlock the dependent.
+func TestContinueDoesNotUnlockOnAForeignMerge(t *testing.T) {
+	e, id := crossEnv(t)
+	e.wsOK("ship", id, "--auto-merge")
+	must(t, os.WriteFile(filepath.Join(e.root, "state-acme-lib"), []byte("MERGED\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(e.root, "head-acme-lib"), []byte("0000000000000000000000000000000000000000\n"), 0o644))
+	out := e.wsOK("publish", "--continue")
+	contains(t, out, "no con el SHA aprobado")
+	contains(t, out, "bloqueado")
+	if strings.Count(ghLog(e), "gh pr merge") != 1 {
+		t.Fatalf("api must stay blocked:\n%s", ghLog(e))
+	}
+	// same head but merged into another base
+	must(t, os.Remove(filepath.Join(e.root, "head-acme-lib")))
+}
+
+// The recorded identity of the PRs (base, repo, dependencies) is saved when they are opened.
+func TestPublishRecordsPRIdentity(t *testing.T) {
+	e, id := crossEnv(t)
+	e.wsOK("ship", id, "--auto-merge")
+	m, _ := manifest.Load(e.dir)
+	in, err := initiative.Load(m, id)
+	must(t, err)
+	if in.Bases["api"] != "main" || in.Slugs["lib"] != "acme/lib" || len(in.Deps["api"]) != 1 || in.Deps["api"][0] != "lib" {
+		t.Fatalf("PR identity not recorded: bases=%v slugs=%v deps=%v", in.Bases, in.Slugs, in.Deps)
+	}
+}
+
+// An already-open PR for the branch that targets another base is refused, not adopted.
+func TestShipRefusesReusingAPRWithAnotherBase(t *testing.T) {
+	e, id := crossEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "view-acme-lib"), []byte("OPEN https://example.test/acme-lib/pull/7\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(e.root, "base-acme-lib"), []byte("develop\n"), 0o644))
+	contains(t, e.wsFail("ship", id), "apunta a \"develop\"")
+}
+
+// A clone whose origin is not the repo declared in ws.yaml is refused by sync and by ship.
+func TestOriginMustMatchTheDeclaredRepo(t *testing.T) {
+	e, id := crossEnv(t)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	e.git(lib, "remote", "set-url", "origin", "git@github.com:someone-else/lib.git")
+	contains(t, e.wsFail("sync", "lib"), "no es el repo declarado")
+	contains(t, e.wsFail("ship", id, "--dry-run"), "no es el repo declarado")
 }
