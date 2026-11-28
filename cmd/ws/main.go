@@ -465,7 +465,7 @@ func cmdCheck(m *manifest.Manifest, args []string, out, stderr io.Writer) error 
 		scope = m.TopoOrder(m.Names())
 	}
 	// Setup only for the projects being checked: another team's broken setup must not block this one.
-	if err := workspace.EnsureSetup(m, scope, out); err != nil {
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, scope), out); err != nil {
 		return err
 	}
 	o := check.Options{Projects: scope, Layers: layers, Accept: accept}
@@ -758,7 +758,7 @@ func cmdVerify(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(setupScope) == 0 && in != nil {
 		setupScope = in.Scope(m)
 	}
-	if err := workspace.EnsureSetup(m, setupScope, out); err != nil {
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, setupScope), out); err != nil {
 		return err
 	}
 	evs, err := verify.Run(m, in, projects, out)
@@ -855,7 +855,7 @@ func cmdGate(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := workspace.EnsureSetup(m, in.Scope(m), out); err != nil {
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, in.Scope(m)), out); err != nil {
 		return err
 	}
 	problems := gate.Evaluate(m, in, out)
@@ -923,9 +923,6 @@ func cmdPublish(m *manifest.Manifest, args []string, out io.Writer) error {
 
 func cmdFuzz(m *manifest.Manifest, args []string, out io.Writer) error {
 	if err := workspace.ValidateNames(m, args); err != nil {
-		return err
-	}
-	if err := workspace.EnsureSetup(m, args, out); err != nil {
 		return err
 	}
 	findings, err := loop.Fuzz(m, args, out)

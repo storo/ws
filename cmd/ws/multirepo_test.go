@@ -665,6 +665,10 @@ func TestShipKeepsRecordWhenAutoMergeFails(t *testing.T) {
 	if len(in.PRs) != 2 || in.Merge["lib"] != "manual" || in.Merge["api"] != "manual" {
 		t.Fatalf("the created PRs must be recorded as manual: prs=%v merge=%v", in.PRs, in.Merge)
 	}
+	// the progress was committed to the meta-repo BEFORE any merge was armed
+	if log := e.git(e.dir, "log", "--format=%s", "-n", "5"); !strings.Contains(log, "progreso de publicación") {
+		t.Fatalf("publication progress must be committed before arming merges:\n%s", log)
+	}
 }
 
 // With the key set, a stripped signature is refused instead of downgraded to "unsigned".
@@ -950,5 +954,34 @@ func TestNestedLockfileTriggersSetup(t *testing.T) {
 	e.wsOK("check")
 	if count() != 2 {
 		t.Fatalf("a nested lockfile change must rerun setup, ran %d", count())
+	}
+}
+
+// An unrelated project with a broken setup never stops the loop or a check of another project;
+// the setup of the upstream a check reads does run.
+func TestSetupCoversUpstreamAndNotUnrelatedProjects(t *testing.T) {
+	e := newEnv(t)
+	lib := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	api := e.repo("api", map[string]string{"README.md": "api\n"})
+	bad := e.repo("bad", map[string]string{"README.md": "bad\n"})
+	e.wsOK("init", ".", "--name", "up")
+	e.wsOK("project", "add", "lib", "--repo", lib)
+	e.wsOK("project", "add", "api", "--repo", api, "--depends-on", "lib", "--check", "needslib=test -f ../lib/BUILT")
+	e.wsOK("project", "add", "bad", "--repo", bad)
+	e.editManifest("    repo: "+lib, "    repo: "+lib+"\n    setup: touch BUILT")
+	e.editManifest("    repo: "+bad, "    repo: "+bad+"\n    setup: exit 1")
+	e.commitMeta("setup")
+	e.wsOK("sync", "lib", "api")
+	built := filepath.Join(e.dir, "projects", "lib", "BUILT")
+	must(t, os.Remove(built))
+	must(t, os.Remove(filepath.Join(e.dir, "projects", "lib", ".git", "ws-setup")))
+	e.wsOK("check", "--project", "api") // lib's setup runs (upstream); bad's does not
+	if _, err := os.Stat(built); err != nil {
+		t.Fatalf("the upstream setup must run before the dependent's checks: %v", err)
+	}
+	// the loop does not abort because an unrelated project is broken
+	code, out := e.ws("", "loop", "--no-fuzz", "--no-sync")
+	if strings.Contains(out, "setup falló en: bad") {
+		t.Fatalf("an unrelated broken setup aborted the loop (exit %d):\n%s", code, out)
 	}
 }

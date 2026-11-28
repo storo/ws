@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/storo/ws/internal/workspace"
 	"io"
 	"regexp"
 	"strings"
@@ -68,6 +69,15 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 	names := m.TopoOrder(m.Names())
 	if len(only) > 0 {
 		names = m.TopoOrder(only)
+	}
+	var withFuzz []string
+	for _, n := range names {
+		if p, _ := m.Project(n); len(p.Fuzz) > 0 {
+			withFuzz = append(withFuzz, n)
+		}
+	}
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, withFuzz), out); err != nil {
+		return nil, err
 	}
 	existing, err := initiative.List(m)
 	if err != nil {
@@ -200,7 +210,7 @@ func allMerged(m *manifest.Manifest, in *initiative.Initiative) bool {
 		if !ok {
 			return false
 		}
-		r := run.Exec(run.Opts{Dir: m.Dir(p), Timeout: time.Minute}, "gh", "pr", "view", url, "--json", "state", "--jq", ".state")
+		r := run.Exec(run.Opts{Dir: m.Dir(p), Timeout: time.Minute, EnvFilter: run.GHEnviron}, "gh", "pr", "view", url, "--json", "state", "--jq", ".state")
 		if !r.OK() || strings.TrimSpace(r.Stdout) != "MERGED" {
 			return false
 		}

@@ -65,12 +65,11 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 		}
 	}
 	if !o.NoSync {
+		// A project that cannot be synced must not stop the others: an initiative that needs it
+		// fails its own checks, the rest keep going.
 		if err := workspace.Sync(m, nil, out); err != nil {
-			return nil, err
+			fmt.Fprintf(out, "! sync con errores (el loop continúa; cada iniciativa se valida con lo que usa): %v\n", err)
 		}
-	}
-	if err := workspace.EnsureSetup(m, nil, out); err != nil {
-		return nil, err
 	}
 	var fuzzErr error
 	if !o.NoFuzz {
@@ -132,6 +131,11 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 	}
 	if err := in.CheckRequirement(); err != nil {
 		return result(initiative.StatusNeedsHuman, err.Error())
+	}
+	// Setup only for what this initiative touches, upstream included: an unrelated project with
+	// a broken setup never blocks it.
+	if err := workspace.EnsureSetup(m, workspace.WithUpstream(m, in.Scope(m)), out); err != nil {
+		return result(in.Status, "setup falla, la iniciativa se reintenta en el próximo loop: "+err.Error())
 	}
 	if err := Start(m, in); err != nil {
 		return result(initiative.StatusNeedsHuman, err.Error())

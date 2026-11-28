@@ -189,7 +189,7 @@ func gh(t Target, args ...string) run.Result {
 	if t.Slug != "" && len(args) > 0 && args[0] == "pr" {
 		args = append(args, "--repo", t.Slug)
 	}
-	return run.Exec(run.Opts{Dir: t.Dir, Timeout: 2 * time.Minute}, "gh", args...)
+	return run.Exec(run.Opts{Dir: t.Dir, Timeout: 2 * time.Minute, EnvFilter: run.GHEnviron}, "gh", args...)
 }
 
 // requiredChecks reports whether the PR base branch has required status checks, so that
@@ -199,7 +199,7 @@ func requiredChecks(t Target) (bool, string) {
 	if t.Slug != "" {
 		repo = t.Slug
 	}
-	r := run.Exec(run.Opts{Dir: t.Dir, Timeout: time.Minute}, "gh", "api", "repos/"+repo+"/branches/"+t.Base+"/protection/required_status_checks",
+	r := run.Exec(run.Opts{Dir: t.Dir, Timeout: time.Minute, EnvFilter: run.GHEnviron}, "gh", "api", "repos/"+repo+"/branches/"+t.Base+"/protection/required_status_checks",
 		"--jq", "((.checks // []) | length) + ((.contexts // []) | length)")
 	if !r.OK() {
 		return false, "sin protección de rama con checks requeridos (o sin permiso para verla)"
@@ -243,7 +243,18 @@ func enableAutoMerge(t Target, url string, out io.Writer) (string, error) {
 // the last step leaves no auto-merge enabled anywhere. Dependents wait (`ws publish --continue`)
 // until the PRs they depend on are merged, so merge order follows the dependency graph.
 func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, body string, autoMerge bool, push func(Target) error, out io.Writer) error {
+	// What an earlier, interrupted attempt already achieved is reconciled, not discarded: a PR
+	// recorded as merged for this very SHA stays merged and is neither pushed nor reopened.
+	prevMerged := map[string]bool{}
 	for _, t := range targets {
+		if in.Merge[t.Name] == MergeMerged && in.SHAs[t.Name] == t.SHA {
+			prevMerged[t.Name] = true
+		}
+	}
+	for _, t := range targets {
+		if prevMerged[t.Name] {
+			continue
+		}
 		if err := push(t); err != nil {
 			return fmt.Errorf("%s: push de %s: %w", t.Name, short(t.SHA), err)
 		}
@@ -262,9 +273,21 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	}
 	title := fmt.Sprintf("[%s] %s", in.ID, in.Title)
 	for _, t := range targets {
+		if prevMerged[t.Name] {
+			fmt.Fprintf(out, "✓ %s: ya mergeado (%s)\n", t.Name, short(t.SHA))
+			continue
+		}
 		url := ""
+		// A PR recorded by an earlier attempt: reuse it if still open for this SHA.
+		if prev := in.PRs[t.Name]; prev != "" {
+			if r := gh(t, "pr", "view", prev, "--json", "state,headRefOid,baseRefName", "--jq", `.state + " " + .headRefOid + " " + .baseRefName`); r.OK() {
+				if f := strings.Fields(r.Stdout); len(f) == 3 && f[0] == "OPEN" && f[2] == t.Base {
+					url = prev
+				}
+			}
+		}
 		// Reuse only an OPEN PR: a closed or merged one for the same branch must not be adopted.
-		if r := gh(t, "pr", "view", t.Branch, "--json", "state,url", "--jq", `.state + " " + .url`); r.OK() {
+		if r := gh(t, "pr", "view", t.Branch, "--json", "state,url", "--jq", `.state + " " + .url`); url == "" && r.OK() {
 			if st, u, ok := strings.Cut(strings.TrimSpace(r.Stdout), " "); ok && st == "OPEN" {
 				// the PR must target the recorded base branch of this project
 				if b := gh(t, "pr", "view", u, "--json", "baseRefName", "--jq", ".baseRefName"); b.OK() && strings.TrimSpace(b.Stdout) != "" && strings.TrimSpace(b.Stdout) != t.Base {
@@ -283,6 +306,10 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		}
 		in.PRs[t.Name] = url
 		fmt.Fprintf(out, "✓ %s: %s (%s)\n", t.Name, url, short(t.SHA))
+		// Each PR is recorded the moment it exists: a failure on the next one loses nothing.
+		if err := in.Save(); err != nil {
+			return fmt.Errorf("%s: PR creado (%s) pero no se pudo guardar el registro: %w", t.Name, url, err)
+		}
 	}
 	if len(targets) > 1 {
 		var b strings.Builder
@@ -299,6 +326,9 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 			return err
 		}
 		for _, t := range targets {
+			if prevMerged[t.Name] {
+				continue
+			}
 			if r := gh(t, "pr", "edit", in.PRs[t.Name], "--body-file", bodyFile); !r.OK() {
 				return fmt.Errorf("%s: gh pr edit (enlaces entre PRs): %s", t.Name, strings.TrimSpace(r.Output))
 			}
@@ -319,6 +349,9 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		in.Bases[t.Name] = t.Base
 		in.Slugs[t.Name] = t.Slug
 		in.Merge[t.Name] = MergePending
+		if prevMerged[t.Name] {
+			in.Merge[t.Name] = MergeMerged
+		}
 	}
 	// Progress is saved BEFORE any merge is enabled: if enabling fails half way, or the job dies,
 	// the record already says which PRs exist, for which SHA and base, so a retry reconciles
@@ -326,8 +359,16 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	if err := in.Save(); err != nil {
 		return fmt.Errorf("no se pudo guardar el progreso de la publicación: %w", err)
 	}
+	// ...and committed (and pushed, when the meta-repo has an origin) before any merge is armed:
+	// if the job dies after this point, the record already says which PRs exist and for what.
+	if err := recordState(m, in, "progreso de publicación", out); err != nil {
+		return fmt.Errorf("el progreso de la publicación no quedó registrado en el meta-repo, no se activa ningún merge: %w", err)
+	}
 	var enabled []Target
 	for _, t := range targets {
+		if prevMerged[t.Name] {
+			continue
+		}
 		switch {
 		case !autoMerge:
 			in.Merge[t.Name] = MergeManual

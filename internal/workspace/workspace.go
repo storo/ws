@@ -71,7 +71,7 @@ func Sync(m *manifest.Manifest, only []string, out io.Writer) error {
 	return EnsureSetup(m, only, out)
 }
 
-var lockfiles = []string{"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "go.sum", "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "requirements.txt", "Gemfile.lock", "composer.lock"}
+var lockfiles = []string{"package.json", "go.mod", "pyproject.toml", "Pipfile", "Cargo.toml", "Gemfile", "composer.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "go.sum", "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "requirements.txt", "Gemfile.lock", "composer.lock"}
 
 // EnsureSetup runs each project's `setup` (e.g. `npm ci`) once per checkout and per setup
 // command, so a fresh clone is usable by check, verify, fuzz and the loop and not only by ship's
@@ -267,5 +267,22 @@ func trackedLockfiles(dir string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// WithUpstream returns names plus everything they depend on (their checkout needs those built
+// too: a check may read ../lib). Empty input stays empty, meaning "all projects".
+func WithUpstream(m *manifest.Manifest, names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range append(append([]string{}, names...), m.Upstream(names)...) {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
 	return out
 }

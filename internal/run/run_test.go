@@ -78,3 +78,20 @@ func TestProjectEnvironDropsAgentModelCredentials(t *testing.T) {
 		t.Fatalf("the agent keeps its model credentials: %s", a)
 	}
 }
+
+func TestGitNetworkEnvironKeepsAuthButNotSecretsAndPinsSSH(t *testing.T) {
+	env := []string{"PATH=/bin", "GH_TOKEN=g", "GIT_CONFIG_COUNT=1", "WS_APPROVAL_KEY=a", "ANTHROPIC_API_KEY=k"}
+	got := strings.Join(GHEnviron(env), " ")
+	if !strings.Contains(got, "GH_TOKEN=g") || !strings.Contains(got, "GIT_CONFIG_COUNT=1") {
+		t.Fatalf("auth configuration must survive: %s", got)
+	}
+	if strings.Contains(got, "WS_APPROVAL_KEY") || strings.Contains(got, "ANTHROPIC") {
+		t.Fatalf("secrets git/gh never need leaked: %s", got)
+	}
+	if !strings.Contains(got, "GIT_SSH_COMMAND=ssh") {
+		t.Fatalf("a project's core.sshCommand must be overridden: %s", got)
+	}
+	if got := strings.Join(GHEnviron([]string{"GIT_SSH_COMMAND=my-ssh"}), " "); strings.Contains(got, "GIT_SSH_COMMAND=ssh") {
+		t.Fatalf("the user's own GIT_SSH_COMMAND must be respected: %s", got)
+	}
+}

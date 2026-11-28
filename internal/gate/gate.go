@@ -321,6 +321,11 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 
 // recordShipped commits the final initiative state (status and PR URLs) to the meta-repo.
 func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) error {
+	return recordState(m, in, "shipped", out)
+}
+
+// recordState commits the initiative record to the meta-repo (and pushes it when it has an origin).
+func recordState(m *manifest.Manifest, in *initiative.Initiative, what string, out io.Writer) error {
 	relDir := "initiatives/" + in.ID
 	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
 	if r := gitm("add", "--", relDir); !r.OK() {
@@ -329,15 +334,15 @@ func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Write
 	if r := gitm("diff", "--cached", "--quiet", "--", relDir); r.ExitCode != 1 {
 		return nil
 	}
-	if r := gitm("commit", "-m", fmt.Sprintf("ws(%s): shipped", in.ID), "--", relDir); !r.OK() {
-		return fmt.Errorf("meta-repo: commit del estado shipped: %s", strings.TrimSpace(r.Output))
+	if r := gitm("commit", "-m", fmt.Sprintf("ws(%s): %s", in.ID, what), "--", relDir); !r.OK() {
+		return fmt.Errorf("meta-repo: commit (%s): %s", what, strings.TrimSpace(r.Output))
 	}
 	if r := gitm("remote", "get-url", "origin"); r.OK() {
 		if r := gitm("push", "origin", "HEAD"); !r.OK() {
-			return fmt.Errorf("meta-repo: push del estado shipped: %s", strings.TrimSpace(r.Output))
+			return fmt.Errorf("meta-repo: push (%s): %s", what, strings.TrimSpace(r.Output))
 		}
 	}
-	fmt.Fprintln(out, "✓ estado shipped y URLs de PR registrados en el meta-repo")
+	fmt.Fprintf(out, "✓ %s registrado en el meta-repo\n", what)
 	return nil
 }
 

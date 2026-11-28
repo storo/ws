@@ -98,14 +98,26 @@ func gitLocalEnviron(env []string) []string {
 // git never needs.
 func gitNetworkEnviron(env []string) []string {
 	var out []string
+	hasSSH := false
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
+		if k == "GIT_SSH_COMMAND" || k == "GIT_SSH" {
+			hasSSH = true
+		}
 		if !gitSecret.MatchString(k) {
 			out = append(out, kv)
 		}
 	}
+	if !hasSSH {
+		// GIT_SSH_COMMAND outranks core.sshCommand: a project's own .git/config cannot swap the
+		// ssh program that receives ws's git credentials.
+		out = append(out, "GIT_SSH_COMMAND=ssh")
+	}
 	return out
 }
+
+// GHEnviron is the environment for gh: its token, but not the approval key or model credentials.
+func GHEnviron(env []string) []string { return gitNetworkEnviron(env) }
 
 // Git runs git with repository hooks and external diff drivers disabled, and with the
 // environment reduced to what the subcommand needs.
