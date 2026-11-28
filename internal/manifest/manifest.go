@@ -109,17 +109,25 @@ type Fuzz struct {
 	FindingExits []int `yaml:"finding_exits,omitempty"`
 }
 
-// IsFindingExit reports whether code is one of the fuzz target's finding exit codes.
-func (f Fuzz) IsFindingExit(code int) bool {
-	if len(f.FindingExits) == 0 {
-		return code == 1
+// IsFinding classifies a fuzz run that exited non-zero. The contract is explicit, with no
+// guessing from the output: the run is a finding only if it printed a `WS_FINDING:` line (and,
+// for server fuzzers, exited 1 or a code in finding_exits), or if its exit code is listed in
+// finding_exits. Any other non-zero exit is a failure of the fuzzer or its tooling.
+func (f Fuzz) IsFinding(code int, output string) bool {
+	if code == 0 {
+		return false
 	}
+	listed := false
 	for _, c := range f.FindingExits {
 		if c == code {
-			return true
+			listed = true
 		}
 	}
-	return false
+	declared := strings.Contains(output, "WS_FINDING:")
+	if f.Server {
+		return declared && (code == 1 || listed)
+	}
+	return declared || listed
 }
 
 // Find walks up from dir until it finds ws.yaml.

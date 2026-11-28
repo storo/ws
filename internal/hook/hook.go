@@ -80,7 +80,7 @@ var segmentSplit = regexp.MustCompile(`&&|\|\||[;|\n]`)
 
 // privileged ws subcommands that certify or ship work: only a human or CI runs them.
 var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"])ws(\.exe)?([\s)'"]|$)`)
-var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|judge\s+record|initiative\s+(lock|reopen)\b|initiative\s+new\b[^|;&]*--auto\b|\bpublish\b|(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|(CLAUDECODE|WS_ROLE)=\s`)
+var privilegedRe = regexp.MustCompile(`(?i)(^|[\s/\\'"(])ws(\.exe)?['")]*\s+(-\S+\s+)*(ship|loop|publish)\b|judge\s+record|initiative\s+(lock|reopen)\b|initiative\s+new\b[^|;&]*--auto\b|(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|(CLAUDECODE|WS_ROLE)=\s`)
 
 // gitWriteRe are git operations that create or move commits. Agents never run them: project
 // work is committed with `ws initiative commit`, and only a human commits the meta-repo.

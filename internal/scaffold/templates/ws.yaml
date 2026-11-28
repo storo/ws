@@ -40,6 +40,7 @@ protected: []
 #    fuzz:                        # outer loop post-release
 #      - name: parser
 #        run: go test ./internal/parser -run=^$ -fuzz=FuzzParse -fuzztime=60s
+#        finding_exits: [1]         # exit codes that mean "found a bug" (or print WS_FINDING: ...)
 #      - name: ui                 # monkey test como usuario (levanta la app con verify)
 #        server: true
 #        run: node ../../verify/fuzz.mjs

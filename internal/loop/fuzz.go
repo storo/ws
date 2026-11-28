@@ -33,7 +33,7 @@ type FuzzFinding struct {
 }
 
 var signalRe = regexp.MustCompile(`(?i)(panic:|fatal error|--- FAIL|FAIL:|Error:|AssertionError|Traceback|failing input|Falsifiable|counterexample)`)
-var noiseRe = regexp.MustCompile(`0x[0-9a-f]+|\d+(\.\d+)?(ms|s|µs|ns)\b|\b\d{2,}\b`)
+var noiseRe = regexp.MustCompile(`0x[0-9a-f]+|\d+(\.\d+)?(ms|s|µs|ns)\b|\b\d{5,}\b|seed[=: ]+\d+`)
 
 // dedupeKey identifies a failure independent of timings, addresses and counters.
 func dedupeKey(project, target, output string) string {
@@ -61,24 +61,6 @@ func dedupeKey(project, target, output string) string {
 	sig = noiseRe.ReplaceAllString(sig, "#")
 	h := sha256.Sum256([]byte(project + "\x00" + target + "\x00" + sig))
 	return hex.EncodeToString(h[:])[:16]
-}
-
-// toolingFailureRe matches output of a command that failed before it could test anything
-// (missing script or module, failed build, command not found); the pattern is deliberately narrow so that app failures mentioning files or errors are never discarded. Exit 1 alone cannot
-// tell a finding from these: node and go both exit 1 for them.
-var toolingFailureRe = regexp.MustCompile(`(?i)(\[build failed\]|\[setup failed\]|cannot find module|MODULE_NOT_FOUND|command not found|is not recognized as an internal or external command)`)
-
-// fuzzerBroke reports an exit 1 that is the fuzzer's or its environment's failure, not the
-// app's. UI fuzzers (server: true, the verify/fuzz.mjs convention) must declare their finding
-// with a WS_FINDING line; any other command is a finding unless its output is a tooling failure.
-func fuzzerBroke(f manifest.Fuzz, output string) bool {
-	if f.Server {
-		return !strings.Contains(output, "WS_FINDING:")
-	}
-	if strings.Contains(output, "WS_FINDING:") {
-		return false
-	}
-	return toolingFailureRe.MatchString(output)
 }
 
 // Fuzz runs every fuzz target and opens one auto initiative per new failure.
@@ -134,11 +116,12 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				fmt.Fprintf(out, "  ✓ sin fallas\n")
 				continue
 			}
-			// Only exit 1 is a finding about the app. Anything else (exit 2 by the verify/fuzz.mjs
-			// convention, command not found, killed, timeout, spawn error) means the fuzzer
-			// itself or its environment broke: no initiative, but the other fuzzers still run.
-			if r.TimedOut || r.Err != nil || r.ExitCode == 0 || !f.IsFindingExit(r.ExitCode) || fuzzerBroke(f, r.Output) {
-				broken = append(broken, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio o del entorno (exit %d, timeout=%v), no se abre iniciativa:\n%s", name, f.Name, r.ExitCode, r.TimedOut, run.Tail(r.Output, 20)))
+			// A finding must be declared (WS_FINDING line or an exit code listed in finding_exits).
+			// Anything else non-zero (exit 2 by the verify/fuzz.mjs convention, a missing script,
+			// command not found, killed, timeout) means the fuzzer or its environment broke: no
+			// initiative, but the other fuzzers still run.
+			if r.TimedOut || r.Err != nil || !f.IsFinding(r.ExitCode, r.Output) {
+				broken = append(broken, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio o del entorno, o no declara su hallazgo (exit %d, timeout=%v): para que sea un hallazgo debe imprimir `WS_FINDING: <qué>` o listar el código en `finding_exits`. No se abre iniciativa:\n%s", name, f.Name, r.ExitCode, r.TimedOut, run.Tail(r.Output, 20)))
 				fmt.Fprintf(out, "  ! error del fuzzer (exit %d), sin iniciativa\n", r.ExitCode)
 				continue
 			}

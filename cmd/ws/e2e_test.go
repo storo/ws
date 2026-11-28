@@ -697,7 +697,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	e.commitMeta("fuzz config")
 	out = e.wsFail("fuzz", "api")
 	contains(t, out, "falla → iniciativa")
-	contains(t, out, "el fuzzer falló por un error propio o del entorno (exit 2")
+	contains(t, out, "el fuzzer falló por un error propio o del entorno, o no declara su hallazgo (exit 2")
 	all, _ := initiative.List(m)
 	var fuzzed *initiative.Initiative
 	for _, x := range all {
@@ -754,7 +754,7 @@ func FuzzName(f *testing.F) {
 	libRemote := e.repo("lib", map[string]string{"go.mod": "module example.com/lib\ngo 1.22\n", "lib.go": buggy, "lib_test.go": fuzz})
 	e.wsOK("init", ".", "--name", "loop")
 	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "test=go test ./...", "--check", "no-credentials=sh -c '! env | grep -q s3cr3t-merge-token'")
-	e.editManifest("    checks:\n      - name: test\n        run: go test ./...", "    checks:\n      - name: test\n        run: go test ./...\n    fuzz:\n      - name: name\n        run: go test -run=^$ -fuzz=FuzzName -fuzztime=3s .")
+	e.editManifest("    checks:\n      - name: test\n        run: go test ./...", "    checks:\n      - name: test\n        run: go test ./...\n    fuzz:\n      - name: name\n        run: go test -run=^$ -fuzz=FuzzName -fuzztime=3s .\n        finding_exits: [1]")
 	// the merge token is in ws's environment (as in CI), never in the agents' or project code's
 	t.Setenv("GH_TOKEN", "s3cr3t-merge-token")
 	t.Setenv("GIT_CONFIG_COUNT", "1")
@@ -845,7 +845,7 @@ func TestOuterLoopRequiresReproToPass(t *testing.T) {
 	libRemote := e.repo("lib", map[string]string{"README": "x\n"})
 	e.wsOK("init", ".", "--name", "loop2")
 	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "ok=true")
-	e.editManifest("    checks:\n      - name: ok\n        run: \"true\"", "    checks:\n      - name: ok\n        run: \"true\"\n    fuzz:\n      - name: repro\n        run: test -f FIXED")
+	e.editManifest("    checks:\n      - name: ok\n        run: \"true\"", "    checks:\n      - name: ok\n        run: \"true\"\n    fuzz:\n      - name: repro\n        run: test -f FIXED\n        finding_exits: [1]")
 	e.wsOK("sync")
 	impl := e.script("lazy-impl", `cat >/dev/null; echo "unrelated" >> projects/lib/README`)
 	judge := e.script("yes-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: looks fine\nDEFECTS: none\n'`)

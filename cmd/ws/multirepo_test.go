@@ -30,11 +30,12 @@ for a in "$@"; do if [ "$prev" = "--repo" ]; then repo="$(echo "$a" | tr / -)"; 
 case "$1 $2" in
   "pr view")
     case "$*" in
+      *"--json state,url"*) if [ -f "`+filepath.Join(e.root, "view-")+`$repo" ]; then cat "`+filepath.Join(e.root, "view-")+`$repo"; exit 0; fi; exit 1;;
       *"--json state"*) cat "`+filepath.Join(e.root, "state-")+`$repo" 2>/dev/null || echo OPEN; exit 0;;
     esac
     exit 1;;
   "pr create") echo "https://example.test/$repo/pull/1";;
-  "pr merge") exit 0;;
+  "pr merge") if [ -f "`+filepath.Join(e.root, "merge-fail")+`" ]; then echo "merge refused" >&2; exit 1; fi; exit 0;;
   "pr edit") exit 0;;
 esac
 case "$1" in
@@ -151,6 +152,7 @@ printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`)
 
 // The evaluating job never needs the write token: it exports SHAs; a separate job publishes them.
 func TestShipExportAndIsolatedPublish(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-test")
 	e, id := crossEnv(t)
 	lib := filepath.Join(e.dir, "projects", "lib")
 	libSHA := e.git(lib, "rev-parse", "HEAD")
@@ -195,6 +197,7 @@ func TestShipExportAndIsolatedPublish(t *testing.T) {
 	// a bundle that does not hold the approved SHA is rejected
 	must(t, os.Rename(filepath.Join(e.root, "projects.gone"), filepath.Join(e.dir, "projects")))
 	exp2 := filepath.Join(e.root, "tampered")
+	t.Setenv("WS_APPROVAL_KEY", "")      // unsigned: the bundle/SHA cross-check must catch it on its own
 	e.wsOK("ship", id, "--export", exp2) // idempotent re-export of the same SHAs
 	ap := filepath.Join(exp2, id, "approval.json")
 	raw, _ := os.ReadFile(ap)
@@ -462,13 +465,13 @@ func TestFuzzFindingExitsAreConfigurable(t *testing.T) {
 	}
 }
 
-// A real app failure whose output mentions files or errors is still a finding.
-func TestFuzzOutputMentioningFilesIsStillAFinding(t *testing.T) {
+// A fuzz target that declares exit 1 as its finding keeps real failures that mention files or errors.
+func TestFuzzDeclaredExitMentioningFilesIsStillAFinding(t *testing.T) {
 	e := newEnv(t)
 	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
 	e.wsOK("init", ".", "--name", "fe2")
 	e.wsOK("project", "add", "lib", "--repo", remote)
-	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: files\n        run: \"echo 'FAIL: open config.json: no such file or directory (ENOENT, SyntaxError in input)' && exit 1\"")
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: files\n        run: \"echo 'FAIL: open config.json: no such file or directory (ENOENT, SyntaxError in input)' && exit 1\"\n        finding_exits: [1]")
 	e.commitMeta("fuzz")
 	e.wsOK("sync")
 	contains(t, e.wsFail("fuzz"), "falla → iniciativa") // findings make ws fuzz exit 1
@@ -516,5 +519,88 @@ func TestSetupReRunsWhenLockfileChanges(t *testing.T) {
 	e.wsOK("check")
 	if count() != 2 {
 		t.Fatalf("setup must rerun after the lockfile changed, ran %d", count())
+	}
+}
+
+// Findings are declared, never guessed: an undeclared exit 1 (npm missing script, missing go
+// module, ENOENT, playwright without browsers...) is a broken fuzzer and opens nothing.
+func TestUndeclaredExitOneIsNotAFinding(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "ud")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: npm\n        run: \"echo 'npm error Missing script: fuzz' && exit 1\"\n      - name: gomod\n        run: \"echo 'go: cannot find main module' && exit 1\"\n      - name: pw\n        run: \"echo \\\"Error: browserType.launch: Executable doesn't exist\\\" && exit 1\"")
+	e.commitMeta("fuzz")
+	e.wsOK("sync")
+	contains(t, e.wsFail("fuzz"), "no declara su hallazgo")
+	m, _ := manifest.Load(e.dir)
+	if list, _ := initiative.List(m); len(list) != 0 {
+		t.Fatalf("no initiative may be opened by a broken fuzzer, got %d", len(list))
+	}
+}
+
+// With WS_APPROVAL_KEY the exported approval is signed; publish verifies it, enables auto-merge
+// only for signed approvals, and refuses a tampered one.
+func TestApprovalSignature(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-1")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--auto-merge", "--export", exp)
+	sig := filepath.Join(exp, id, "approval.sig")
+	if _, err := os.Stat(sig); err != nil {
+		t.Fatalf("approval must be signed: %v", err)
+	}
+	// tampered approval: signature no longer matches
+	ap := filepath.Join(exp, id, "approval.json")
+	raw, _ := os.ReadFile(ap)
+	must(t, os.WriteFile(ap, []byte(strings.Replace(string(raw), `"auto_merge": true`, `"auto_merge":  true`, 1)), 0o644))
+	contains(t, e.wsFail("publish", exp, "--auto-merge"), "firma de la aprobación no es válida")
+	must(t, os.WriteFile(ap, raw, 0o644))
+	// a different key cannot verify it
+	t.Setenv("WS_APPROVAL_KEY", "k-2")
+	contains(t, e.wsFail("publish", exp, "--auto-merge"), "firma de la aprobación no es válida")
+	// signed with the right key but no key in the publish job: refused, not silently downgraded
+	t.Setenv("WS_APPROVAL_KEY", "")
+	contains(t, e.wsFail("publish", exp, "--auto-merge"), "no tiene WS_APPROVAL_KEY")
+	t.Setenv("WS_APPROVAL_KEY", "k-1")
+	contains(t, e.wsOK("publish", exp, "--auto-merge"), "https://example.test/acme-lib/pull/1")
+}
+
+// Unsigned approvals still publish PRs, but never with auto-merge.
+func TestUnsignedApprovalNeverAutoMerges(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--auto-merge", "--export", exp)
+	out := e.wsOK("publish", exp, "--auto-merge")
+	contains(t, out, "aprobación sin firmar")
+	if strings.Contains(ghLog(e), "gh pr merge") {
+		t.Fatalf("unsigned approvals must not enable auto-merge:\n%s", ghLog(e))
+	}
+}
+
+// A closed PR for the same branch is never adopted: a new one is opened.
+func TestShipOpensNewPRWhenTheOldOneIsClosed(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "")
+	e, id := crossEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "view-acme-lib"), []byte("CLOSED https://example.test/old/9\n"), 0o644))
+	out := e.wsOK("ship", id)
+	contains(t, out, "https://example.test/acme-lib/pull/1")
+	if strings.Contains(out, "old/9") {
+		t.Fatalf("a closed PR must not be reused:\n%s", out)
+	}
+}
+
+// When enabling auto-merge fails, the record of the PRs that exist is still saved and
+// nothing stays armed.
+func TestShipKeepsRecordWhenAutoMergeFails(t *testing.T) {
+	e, id := crossEnv(t)
+	must(t, os.WriteFile(filepath.Join(e.root, "merge-fail"), nil, 0o644))
+	e.wsFail("ship", id, "--auto-merge")
+	m, _ := manifest.Load(e.dir)
+	in, err := initiative.Load(m, id)
+	must(t, err)
+	if len(in.PRs) != 2 || in.Merge["lib"] != "manual" || in.Merge["api"] != "manual" {
+		t.Fatalf("the created PRs must be recorded as manual: prs=%v merge=%v", in.PRs, in.Merge)
 	}
 }

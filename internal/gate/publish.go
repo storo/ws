@@ -1,6 +1,9 @@
 package gate
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +21,41 @@ import (
 	"github.com/storo/ws/internal/manifest"
 	"github.com/storo/ws/internal/run"
 )
+
+// ApprovalKeyEnv names the secret that authenticates approvals between the evaluate and the
+// publish job. ws reads it from its own environment and never passes it to agents or project
+// code (AgentEnviron drops it, and on Linux the process is non-dumpable).
+const ApprovalKeyEnv = "WS_APPROVAL_KEY"
+
+func signApproval(raw []byte) (string, bool) {
+	key := os.Getenv(ApprovalKeyEnv)
+	if key == "" {
+		return "", false
+	}
+	h := hmac.New(sha256.New, []byte(key))
+	h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+// verifyApproval returns (signed, err): unsigned approvals are allowed but never auto-merge;
+// a present signature that does not verify (or a signature this job cannot check) is an error.
+func verifyApproval(apDir string, raw []byte) (bool, error) {
+	sigRaw, err := os.ReadFile(filepath.Join(apDir, "approval.sig"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	want, ok := signApproval(raw)
+	if !ok {
+		return false, fmt.Errorf("la aprobación está firmada pero este job no tiene %s para verificarla", ApprovalKeyEnv)
+	}
+	if !hmac.Equal([]byte(want), []byte(strings.TrimSpace(string(sigRaw)))) {
+		return false, fmt.Errorf("la firma de la aprobación no es válida: el artefacto fue modificado")
+	}
+	return true, nil
+}
 
 // Merge states per project PR.
 const (
@@ -200,8 +238,11 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	title := fmt.Sprintf("[%s] %s", in.ID, in.Title)
 	for _, t := range targets {
 		url := ""
-		if r := gh(t, "pr", "view", t.Branch, "--json", "url", "--jq", ".url"); r.OK() {
-			url = strings.TrimSpace(r.Stdout)
+		// Reuse only an OPEN PR: a closed or merged one for the same branch must not be adopted.
+		if r := gh(t, "pr", "view", t.Branch, "--json", "state,url", "--jq", `.state + " " + .url`); r.OK() {
+			if st, u, ok := strings.Cut(strings.TrimSpace(r.Stdout), " "); ok && st == "OPEN" {
+				url = u
+			}
 		}
 		if url == "" {
 			r := gh(t, "pr", "create", "--base", t.Base, "--head", t.Branch, "--title", title, "--body-file", bodyFile)
@@ -240,6 +281,9 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 	in.Merge = map[string]string{}
 	for _, t := range targets {
 		in.SHAs[t.Name] = t.SHA
+	}
+	var enabled []Target
+	for _, t := range targets {
 		switch {
 		case !autoMerge:
 			in.Merge[t.Name] = MergeManual
@@ -249,7 +293,27 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		default:
 			state, err := enableAutoMerge(t, in.PRs[t.Name], out)
 			if err != nil {
+				// Leave nothing half-armed: switch off auto-merge on PRs already enabled, and keep
+				// the record of every PR that exists so a human can see them.
+				for _, done := range enabled {
+					if r := gh(done, "pr", "merge", in.PRs[done.Name], "--disable-auto"); !r.OK() {
+						err = fmt.Errorf("%w; además no se pudo desactivar el auto-merge de %s: %s", err, done.Name, strings.TrimSpace(r.Output))
+					}
+					in.Merge[done.Name] = MergeManual
+				}
+				in.Merge[t.Name] = MergeManual
+				for _, rest := range targets {
+					if _, ok := in.Merge[rest.Name]; !ok {
+						in.Merge[rest.Name] = MergeManual
+					}
+				}
+				if serr := in.Save(); serr != nil {
+					err = fmt.Errorf("%w; y no se pudo guardar el registro: %v", err, serr)
+				}
 				return err
+			}
+			if state == MergeAuto {
+				enabled = append(enabled, t)
 			}
 			in.Merge[t.Name] = state
 		}
@@ -400,6 +464,13 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 	if err := os.WriteFile(filepath.Join(dst, "approval.json"), b, 0o644); err != nil {
 		return err
 	}
+	if sig, ok := signApproval(b); ok {
+		if err := os.WriteFile(filepath.Join(dst, "approval.sig"), []byte(sig), 0o644); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(out, "• %s no está definido: la aprobación sale sin firmar y ws publish no activará auto-merge con ella\n", ApprovalKeyEnv)
+	}
 	if err := copyTree(in.Dir, filepath.Join(dst, "initiative")); err != nil {
 		return err
 	}
@@ -446,7 +517,18 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 			continue
 		}
 		// One bad approval must not keep the others from publishing: errors are collected.
-		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, autoMerge, out); err != nil {
+		signed, verr := verifyApproval(filepath.Join(dir, e.Name()), raw)
+		if verr != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, verr))
+			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, verr)
+			continue
+		}
+		merge := autoMerge
+		if autoMerge && !signed {
+			fmt.Fprintf(out, "• %s: aprobación sin firmar (o job sin %s): los PRs se abren sin auto-merge, para revisión humana\n", ap.Initiative, ApprovalKeyEnv)
+			merge = false
+		}
+		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
 			continue

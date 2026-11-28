@@ -35,7 +35,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WS_MODULE: github.com/storo/ws/cmd/ws@latest
+  # Fija la versión de ws con la variable de repo WS_REF (un tag o SHA). Sin ella usa latest;
+  # en el job publish, que tiene el token de escritura, conviene fijarla siempre.
+  WS_MODULE: github.com/storo/ws/cmd/ws@${{ vars.WS_REF || 'latest' }}
 
 jobs:
   evaluate:
@@ -68,6 +70,9 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           # Solo lectura de los repos de los proyectos.
           GH_TOKEN: ${{ secrets.WS_READ_TOKEN }}
+          # Firma las aprobaciones que exporta. ws lo lee de su propio entorno y nunca se lo pasa
+          # a agentes ni a código de proyectos.
+          WS_APPROVAL_KEY: ${{ secrets.WS_APPROVAL_KEY }}
           GIT_CONFIG_COUNT: "2"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_READ_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: git@github.com:
@@ -113,6 +118,7 @@ jobs:
       - name: Publicar SHAs aprobados y avanzar el orden de merge
         env:
           GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+          WS_APPROVAL_KEY: ${{ secrets.WS_APPROVAL_KEY }}
           GIT_CONFIG_COUNT: "2"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: git@github.com:
@@ -136,4 +142,5 @@ jobs:
         run: |
           git add initiatives
           git diff --cached --quiet || git commit -m "ws publish: estado de iniciativas (${{ github.run_id }})"
-          git push
+          # alguien pudo pushear al meta-repo mientras evaluate corría (hasta 4 h)
+          for i in 1 2 3; do git pull --rebase -q origin "$(git rev-parse --abbrev-ref HEAD)" && git push && break; sleep 5; done
