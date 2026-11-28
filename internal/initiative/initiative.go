@@ -74,6 +74,9 @@ type Initiative struct {
 	// SHAs are the approved commits pushed per project; Merge is each PR's merge state.
 	SHAs  map[string]string `yaml:"shas,omitempty" json:"shas,omitempty"`
 	Merge map[string]string `yaml:"merge,omitempty" json:"merge,omitempty"`
+	// Evidence records, per project, whether its auto-merge was backed by runtime verification
+	// as decided by the job that published it (not by the artifact).
+	Evidence map[string]bool `yaml:"evidence,omitempty" json:"evidence,omitempty"`
 
 	Dir string `yaml:"-" json:"-"`
 }

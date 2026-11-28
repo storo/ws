@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/storo/ws/internal/initiative"
 	"github.com/storo/ws/internal/manifest"
@@ -484,9 +485,17 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 		t.Fatalf("evidence content = %q", got)
 	}
 	// verify must not leave the server running
-	if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+	// (poll briefly: the OS may take a moment to release the listener after the process exits)
+	for i := 0; ; i++ {
+		c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			break
+		}
 		c.Close()
-		t.Fatal("verify left the server running")
+		if i >= 40 {
+			t.Fatal("verify left the server running")
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 
 	// judge FAIL then PASS; packet contains requirement verbatim and diff, never verdicts or evidence

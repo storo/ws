@@ -104,8 +104,9 @@ type Fuzz struct {
 	// Server starts the app with the project's verify config (start, ready_url, base_url,
 	// feature_map) around the command, for fuzzers that drive the running app like a user.
 	Server bool `yaml:"server,omitempty"`
-	// FindingExits are the exit codes that mean "found a problem in the app" (default: 1).
-	// Any other non-zero code is a failure of the fuzzer itself (e.g. cargo test uses 101).
+	// FindingExits are the exit codes that mean "found a problem in the app" (e.g. [1], or [101]
+	// for cargo test). There is no default: without this list a run is a finding only if it
+	// prints a `WS_FINDING:` line. Any other non-zero exit is a failure of the fuzzer itself.
 	FindingExits []int `yaml:"finding_exits,omitempty"`
 }
 

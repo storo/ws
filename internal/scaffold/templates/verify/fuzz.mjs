@@ -179,6 +179,7 @@ await mkdir(outDir, { recursive: true }).catch(() => {});
 await writeFile(path.join(outDir, "fuzz-report.json"), JSON.stringify({ seed, actions, failures }, null, 2)).catch(() => {});
 if (fuzzerErrors.length > 0) {
   console.error(`verify/fuzz.mjs falló por un error propio (no es un hallazgo de la app):\n${fuzzerErrors.join("\n")}`);
-  process.exit(2);
+  // Real findings seen before the script's own errors are still reported: exit 1, never lost as exit 2.
+  process.exit(failures.length > 0 ? 1 : 2);
 }
 process.exit(failures.length > 0 ? 1 : 0);

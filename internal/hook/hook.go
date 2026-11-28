@@ -79,8 +79,8 @@ var pathTokenRe = regexp.MustCompile(`[A-Za-z0-9_.~*?\-]*[/\\.][A-Za-z0-9_./\\*?
 var segmentSplit = regexp.MustCompile(`&&|\|\||[;|\n]`)
 
 // privileged ws subcommands that certify or ship work: only a human or CI runs them.
-var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"])ws(\.exe)?([\s)'"]|$)`)
-var privilegedRe = regexp.MustCompile(`(?i)(^|[\s/\\'"(])ws(\.exe)?['")]*\s+(-\S+\s+)*(ship|loop|publish)\b|judge\s+record|initiative\s+(lock|reopen)\b|initiative\s+new\b[^|;&]*--auto\b|(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|(CLAUDECODE|WS_ROLE)=\s`)
+var wsWordRe = regexp.MustCompile(`(?i)(^|[\s/\\(;&|$'"` + "`" + `])ws(\.exe)?([\s)'"` + "`" + `]|$)`)
+var privilegedRe = regexp.MustCompile(`(?i)(^|[\s/\\'"(` + "`" + `])ws(\.exe)?['")]*\s+(-\S+\s+)*(ship|loop|publish)\b|judge\s+record|initiative\s+(lock|reopen)\b|initiative\s+new\b[^|;&]*--auto\b|(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\s*(CLAUDECODE|WS_ROLE)|\bunset\s+(CLAUDECODE|WS_ROLE)|(CLAUDECODE|WS_ROLE)=\s`)
 
 // gitWriteRe are git operations that create or move commits. Agents never run them: project
 // work is committed with `ws initiative commit`, and only a human commits the meta-repo.
@@ -277,7 +277,15 @@ var agentEnvTamperRe = regexp.MustCompile(`(?i)(^|[\s;&|(])env\s+[^|;&]*-u\s*=?\
 var freeTextFlagRe = regexp.MustCompile(`(--(?:requirement|title|description|accept|check|layer-note)(?:=|\s+))("[^"]*"|'[^']*')`)
 
 func privileged(cmd string) bool {
-	cmd = freeTextFlagRe.ReplaceAllString(cmd, `${1}""`)
+	// Blank the prose value of those flags, except when the shell would still run something
+	// inside it ($(...), backticks, ${...} in double quotes): then the value is left visible.
+	cmd = freeTextFlagRe.ReplaceAllStringFunc(cmd, func(m string) string {
+		sub := freeTextFlagRe.FindStringSubmatch(m)
+		if strings.HasPrefix(sub[2], `"`) && strings.ContainsAny(sub[2], "$`") {
+			return m
+		}
+		return sub[1] + `""`
+	})
 	// Hiding the agent environment from ws (so it takes the session for a human) is itself
 	// privileged, wherever in the command line the ws call is.
 	if agentEnvTamperRe.MatchString(cmd) && wsWordRe.MatchString(cmd) {

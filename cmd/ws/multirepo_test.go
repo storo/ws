@@ -604,3 +604,61 @@ func TestShipKeepsRecordWhenAutoMergeFails(t *testing.T) {
 		t.Fatalf("the created PRs must be recorded as manual: prs=%v merge=%v", in.PRs, in.Merge)
 	}
 }
+
+// With the key set, a stripped signature is refused instead of downgraded to "unsigned".
+func TestPublishRefusesStrippedSignature(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-1")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--auto-merge", "--export", exp)
+	must(t, os.Remove(filepath.Join(exp, id, "approval.sig")))
+	contains(t, e.wsFail("publish", exp, "--auto-merge"), "falta approval.sig")
+	if strings.Contains(ghLog(e), "pr create") {
+		t.Fatal("nothing may be published")
+	}
+}
+
+// A failed publish (base moved) returns the initiative to in-progress so it is evaluated again.
+func TestFailedPublishReopensTheInitiative(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "")
+	e, id := crossEnv(t)
+	libRemote := filepath.Join(e.remote, "lib.git")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	m, _ := manifest.Load(e.dir)
+	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusApproved {
+		t.Fatalf("precondition: approved, got %s", in.Status)
+	}
+	other := filepath.Join(e.root, "other")
+	e.git(e.root, "clone", "-q", libRemote, other)
+	must(t, os.WriteFile(filepath.Join(other, "NEW"), []byte("x"), 0o644))
+	e.git(other, "add", "-A")
+	e.git(other, "commit", "-qm", "base moved")
+	e.git(other, "push", "-q", "origin", "main")
+	contains(t, e.wsFail("publish", exp), "no desciende de la rama base")
+	m, _ = manifest.Load(e.dir)
+	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusInProgress {
+		t.Fatalf("a failed publish must return the initiative to in-progress, got %s", in.Status)
+	}
+}
+
+// Evidence for dependents is decided once, by the job that opened the PRs, and recorded:
+// --continue never recomputes it from the initiative's own acceptance list.
+func TestContinueUsesRecordedEvidence(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-1")
+	e, id := crossEnv(t)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--auto-merge", "--export", exp)
+	e.wsOK("publish", exp, "--auto-merge")
+	m, _ := manifest.Load(e.dir)
+	in, _ := initiative.Load(m, id)
+	if v, ok := in.Evidence["api"]; !ok || v {
+		t.Fatalf("publish job has no verify for api: evidence must be recorded false, got %v", in.Evidence)
+	}
+	must(t, os.WriteFile(filepath.Join(e.root, "state-acme-lib"), []byte("MERGED\n"), 0o644))
+	out := e.wsOK("publish", "--continue")
+	contains(t, out, "sin auto-merge en api")
+	if strings.Contains(ghLog(e), "pr merge https://example.test/acme-api") {
+		t.Fatalf("api must stay manual:\n%s", ghLog(e))
+	}
+}

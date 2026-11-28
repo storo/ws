@@ -30,8 +30,9 @@ on:
         type: boolean
         default: true
 
+# Los avisos `merged` van en su propio grupo: no compiten con una evaluación larga ni se pierden.
 concurrency:
-  group: ws-loop
+  group: ws-loop-${{ github.event.action == 'merged' && 'merged' || 'main' }}
   cancel-in-progress: false
 
 env:
@@ -105,6 +106,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
+      - name: Exigir versión fijada de ws (este job tiene el token de escritura)
+        run: |
+          if [ -z "${{ vars.WS_REF }}" ]; then
+            echo "Define la variable de repositorio WS_REF con un tag o SHA de ws: este job tiene el token de escritura y no debe instalar @latest." >&2
+            exit 1
+          fi
       - run: go install "$WS_MODULE"
       - uses: actions/download-artifact@v4
         with:

@@ -246,11 +246,21 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 		return fmt.Errorf("no hay nada que publicar: ningún proyecto tiene commits nuevos")
 	}
 	if o.ExportDir != "" {
-		if err := Export(m, in, targets, o.AutoMerge, o.ExportDir, out); err != nil {
+		// The exported record carries the approved status, so a failed publish can detect and
+		// reopen it; if exporting fails the previous status is restored.
+		prev := in.Status
+		in.Status = initiative.StatusApproved
+		if err := in.Save(); err != nil {
 			return err
 		}
-		in.Status = initiative.StatusApproved
-		return in.Save()
+		if err := Export(m, in, targets, o.AutoMerge, o.ExportDir, out); err != nil {
+			in.Status = prev
+			if serr := in.Save(); serr != nil {
+				return fmt.Errorf("%w; y no se pudo restaurar el estado: %v", err, serr)
+			}
+			return err
+		}
+		return nil
 	}
 	pub, err := publishEvidence(m, in, false, out)
 	if err != nil {

@@ -42,6 +42,11 @@ func signApproval(raw []byte) (string, bool) {
 func verifyApproval(apDir string, raw []byte) (bool, error) {
 	sigRaw, err := os.ReadFile(filepath.Join(apDir, "approval.sig"))
 	if errors.Is(err, fs.ErrNotExist) {
+		if os.Getenv(ApprovalKeyEnv) != "" {
+			// This job has the key, so every approval it receives must be signed: a missing
+			// signature is a stripped one, not a configuration choice.
+			return false, fmt.Errorf("falta approval.sig y este job exige aprobaciones firmadas (%s está definido)", ApprovalKeyEnv)
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -205,7 +210,17 @@ func enableAutoMerge(t Target, url string, out io.Writer) (string, error) {
 		fmt.Fprintf(out, "  sin auto-merge en %s: %s en %s; queda para revisión humana\n", t.Name, why, t.Base)
 		return MergeManual, nil
 	}
-	r := gh(t, "pr", "merge", url, "--auto", "--squash", "--delete-branch", "--match-head-commit", t.SHA)
+	method := "--squash"
+	switch strings.ToLower(os.Getenv("WS_MERGE_METHOD")) {
+	case "", "squash":
+	case "merge":
+		method = "--merge"
+	case "rebase":
+		method = "--rebase"
+	default:
+		return "", fmt.Errorf("WS_MERGE_METHOD debe ser squash, merge o rebase")
+	}
+	r := gh(t, "pr", "merge", url, "--auto", method, "--delete-branch", "--match-head-commit", t.SHA)
 	if !r.OK() {
 		return "", fmt.Errorf("%s: gh pr merge --auto: %s", t.Name, strings.TrimSpace(r.Output))
 	}
@@ -279,8 +294,10 @@ func openPRs(m *manifest.Manifest, in *initiative.Initiative, targets []Target, 
 		in.SHAs = map[string]string{}
 	}
 	in.Merge = map[string]string{}
+	in.Evidence = map[string]bool{}
 	for _, t := range targets {
 		in.SHAs[t.Name] = t.SHA
+		in.Evidence[t.Name] = t.Evidence
 	}
 	var enabled []Target
 	for _, t := range targets {
@@ -327,17 +344,12 @@ func targetsFromRecord(m *manifest.Manifest, in *initiative.Initiative) []Target
 	for n := range in.SHAs {
 		set[n] = true
 	}
-	evidence := map[string]bool{}
-	for _, n := range in.Projects {
-		evidence[n] = true
-	}
-	for _, n := range withoutEvidence(m, in) {
-		evidence[n] = false
-	}
 	var out []Target
 	for _, name := range m.TopoOrder(keysOf(in.SHAs)) {
 		p, _ := m.Project(name)
-		t := Target{Name: name, Base: p.Branch, Branch: in.Branch, SHA: in.SHAs[name], Deps: depsWithin(m, name, set), Evidence: evidence[name], Slug: slugOf(p.Repo)}
+		// Evidence was decided once, by the job that opened the PRs, and recorded; --continue
+		// never recomputes it from the initiative's own (artifact-supplied) acceptance list.
+		t := Target{Name: name, Base: p.Branch, Branch: in.Branch, SHA: in.SHAs[name], Deps: depsWithin(m, name, set), Evidence: in.Evidence[name], Slug: slugOf(p.Repo)}
 		if gitx.IsRepo(m.Dir(p)) {
 			t.Dir = m.Dir(p)
 		}
@@ -531,6 +543,7 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
+			reopenAfterFailedPublish(m, ap.Initiative, out)
 			continue
 		}
 		published++
@@ -773,4 +786,20 @@ func ContinueAll(m *manifest.Manifest, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// reopenAfterFailedPublish returns an initiative that was exported as approved to in-progress
+// when its publish fails (e.g. the base moved while evaluating), so the loop evaluates it again
+// instead of skipping an `approved` initiative forever.
+func reopenAfterFailedPublish(m *manifest.Manifest, id string, out io.Writer) {
+	in, err := initiative.Load(m, id)
+	if err != nil || in.Status != initiative.StatusApproved {
+		return
+	}
+	in.Status = initiative.StatusInProgress
+	if err := in.Save(); err != nil {
+		fmt.Fprintf(out, "! %s: no se pudo devolver la iniciativa a in-progress: %v\n", id, err)
+		return
+	}
+	fmt.Fprintf(out, "• %s: la publicación falló; la iniciativa vuelve a in-progress y el loop la evaluará de nuevo\n", id)
 }
