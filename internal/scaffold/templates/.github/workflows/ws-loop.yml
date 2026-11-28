@@ -83,7 +83,9 @@ jobs:
           flag=""
           # Auto-merge es opt-in: input de workflow_dispatch o variable de repo WS_AUTO_MERGE=true.
           if [ "${{ inputs.auto_merge }}" = "true" ] || [ "${{ vars.WS_AUTO_MERGE }}" = "true" ]; then flag="--auto-merge"; fi
-          ws loop $flag --export "$RUNNER_TEMP/approved"
+          # exec: ws sustituye al shell. Así WS_APPROVAL_KEY solo vive en el entorno de ws (no volcable),
+          # no en el de un shell padre que el código de los proyectos pueda leer en /proc.
+          exec ws loop $flag --export "$RUNNER_TEMP/approved"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

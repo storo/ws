@@ -123,13 +123,10 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 		}
 		src, dst := filepath.Join(m.Root, e.Name()), filepath.Join(tmp, e.Name())
 		if e.IsDir() {
-			linked, err := linkDir(src, dst)
+			nested, err := copyMeta(src, dst)
+			links = append(links, nested...)
 			if err != nil {
 				add("no se pudo preparar %s en el checkout limpio: %v", e.Name(), err)
-				continue
-			}
-			if linked {
-				links = append(links, dst)
 			}
 			continue
 		}
@@ -253,4 +250,37 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return os.WriteFile(dst, b, 0o644)
+}
+
+// copyMeta copies a meta-repo directory into the clean workspace so that project code running there
+// (setup, verify) cannot write through to the real configuration. Only dependency caches
+// (node_modules, which holds symlinks and is large) are linked, never rules, verify scripts or
+// initiative records. It returns the links it created, for cleanup.
+func copyMeta(src, dst string) ([]string, error) {
+	var links []string
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			if d.Name() == "node_modules" && rel != "." {
+				linked, err := linkDir(p, target)
+				if err != nil {
+					return err
+				}
+				if linked {
+					links = append(links, target)
+				}
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return copyFile(p, target)
+	})
+	return links, err
 }

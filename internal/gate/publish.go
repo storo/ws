@@ -618,7 +618,7 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge bool,
 		}
 		// Changes to CI/automation definitions never travel through an unattended publish: with the
 		// write token they could widen their own permissions. A human reviews them.
-		if r := run.Git(run.Opts{Dir: repoDir}, "diff", "--name-only", "refs/ws/base...refs/ws/approved"); !r.OK() {
+		if r := run.Git(run.Opts{Dir: repoDir}, "diff", "--name-only", "--no-renames", "refs/ws/base...refs/ws/approved"); !r.OK() {
 			return fmt.Errorf("%s: no se pudo leer el diff del SHA aprobado: %s", a.Name, strings.TrimSpace(r.Output))
 		} else {
 			for _, f := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
