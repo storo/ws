@@ -590,9 +590,20 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 			}
 			req = string(b)
 		}
-		in, err := initiative.New(m, initiative.NewOptions{Title: strings.Join(pos, " "), Projects: projects, Requirement: req, Auto: *auto, Accept: acc})
+		source := initiative.SourceHuman
+		if agentSession() {
+			if *auto {
+				return fmt.Errorf("--auto no se permite desde una sesión de agente: solo un humano habilita el procesamiento automático")
+			}
+			source = initiative.SourceAgent
+		}
+		in, err := initiative.New(m, initiative.NewOptions{Title: strings.Join(pos, " "), Projects: projects, Requirement: req, Auto: *auto, Accept: acc,
+			Source: source, Commit: !agentSession()})
 		if err != nil {
 			return err
+		}
+		if agentSession() {
+			fmt.Fprintf(out, "• creada desde una sesión de agente: no se commiteó. El humano la revisa y la commitea (git add initiatives/%s && git commit) antes de que se pueda juzgar o mergear.\n", in.ID)
 		}
 		fmt.Fprintf(out, "✓ iniciativa %s\n  requerimiento: %s\n  rama: %s\n", in.ID, rel(m, in.RequirementPath()), in.Branch)
 		if req == "" {
@@ -638,7 +649,10 @@ func cmdInitiative(m *manifest.Manifest, args []string, out io.Writer) error {
 	}
 	switch args[0] {
 	case "show":
-		req, _ := in.Requirement()
+		req, err := in.Requirement()
+		if err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "id: %s\ntítulo: %s\nestado: %s\norigen: %s\nproyectos: %s\nalcance (con dependientes): %s\nrama: %s\n",
 			in.ID, in.Title, in.Status, in.Source, strings.Join(in.Projects, ", "), strings.Join(in.Scope(m), ", "), in.Branch)
 		for _, a := range in.Accept {

@@ -1,9 +1,13 @@
 # Outer loop: después de cada release de un proyecto (repository_dispatch "release"),
-# a diario o a mano: fuzzing → iniciativas → implementador → juez ciego → gate → PR con auto-merge.
+# a diario o a mano: fuzzing → iniciativas → implementador → juez ciego → ship → PR con auto-merge.
 #
 # En cada repo de proyecto, al publicar un release, avisa a este workspace:
 #   - run: gh api repos/<owner>/<workspace>/dispatches -f event_type=release -f client_payload[project]=<name>
 #     env: { GH_TOKEN: ${{ secrets.WS_DISPATCH_TOKEN }} }
+#
+# Separación de credenciales: el token con permiso de push/merge (WS_REPOS_TOKEN) solo llega al
+# proceso `ws` por variables de entorno (GH_TOKEN y GIT_CONFIG_*). Nunca se escribe en un
+# gitconfig ni en .git/config, y ws lo quita del entorno de los agentes (claude -p) que lanza.
 name: ws loop
 
 on:
@@ -33,6 +37,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -44,24 +50,30 @@ jobs:
           go install "$WS_MODULE"
           npm install -g @anthropic-ai/claude-code
           if [ -f verify/package.json ]; then (cd verify && npm ci && npx playwright install --with-deps chromium); fi
-      - name: Configurar git
-        env:
-          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+      - name: Identidad git
         run: |
           git config --global user.name "ws-bot"
           git config --global user.email "ws-bot@users.noreply.github.com"
-          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "git@github.com:"
       - name: Outer loop
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Necesita permiso para push y PRs en los repos de los proyectos.
+          # Push y PRs en los repos de proyecto y en este meta-repo. Solo visible para ws.
           GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: git@github.com:
+          GIT_CONFIG_KEY_1: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_1: https://github.com/
         run: |
           flag=""
           if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
           ws loop $flag
       - name: Guardar iniciativas, evidencia y veredictos
         if: always()
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
         run: |
           git add initiatives
           git diff --cached --quiet || git commit -m "ws loop: iniciativas y evidencia (${{ github.run_id }})"

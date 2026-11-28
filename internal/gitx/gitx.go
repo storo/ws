@@ -18,7 +18,7 @@ import (
 const timeout = 5 * time.Minute
 
 func git(dir string, args ...string) (string, error) {
-	r := run.Exec(run.Opts{Dir: dir, Timeout: timeout}, "git", args...)
+	r := run.Git(run.Opts{Dir: dir, Timeout: timeout}, args...)
 	if !r.OK() {
 		msg := strings.TrimSpace(r.Output)
 		if r.Err != nil {
@@ -177,7 +177,7 @@ func Diff(dir, baseRef string) (string, error) {
 		return "", err
 	}
 	for _, f := range un {
-		r := run.Exec(run.Opts{Dir: dir, Timeout: timeout}, "git", "diff", "--no-color", "--no-index", "--", nullDevice(), f)
+		r := run.Git(run.Opts{Dir: dir, Timeout: timeout}, "diff", "--no-color", "--no-index", "--", nullDevice(), f)
 		// --no-index exits 1 when files differ: that is the expected case.
 		if r.Err != nil {
 			return "", fmt.Errorf("git diff --no-index %s: %v", f, r.Err)

@@ -295,7 +295,7 @@ func Record(m *manifest.Manifest, in *initiative.Initiative, output string, judg
 	round := len(vs) + 1
 	metaRaw, err := os.ReadFile(filepath.Join(StateDir(m, in.ID), fmt.Sprintf("round-%d.json", round)))
 	if errors.Is(err, fs.ErrNotExist) {
-		return Verdict{}, fmt.Errorf("no hay paquete para la ronda %d: corre `ws judge packet %s` antes de registrar", round, in.ID)
+		return Verdict{}, fmt.Errorf("no hay paquete para la ronda %d: corre `ws judge run %s`", round, in.ID)
 	}
 	if err != nil {
 		return Verdict{}, err
@@ -378,7 +378,7 @@ func CurrentPass(m *manifest.Manifest, in *initiative.Initiative) error {
 		return err
 	}
 	if len(vs) == 0 {
-		return fmt.Errorf("sin veredicto del juez: corre `ws judge packet %s` y el juez ciego", in.ID)
+		return fmt.Errorf("sin veredicto del juez: corre `ws judge run %s`", in.ID)
 	}
 	last := vs[len(vs)-1]
 	if last.Verdict != PASS {
@@ -421,7 +421,7 @@ func Run(m *manifest.Manifest, in *initiative.Initiative, command string, timeou
 		return Verdict{}, err
 	}
 	r := run.Shell(command, run.Opts{Dir: m.Root, Stdin: strings.NewReader(packet), Timeout: timeout,
-		Env: map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
+		AgentEnv: true, Env: map[string]string{"WS_ROLE": "judge", "WS_INITIATIVE": in.ID}})
 	if err := restore(); err != nil {
 		return Verdict{}, err
 	}

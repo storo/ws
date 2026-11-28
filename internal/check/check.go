@@ -22,7 +22,9 @@ type Options struct {
 	Projects []string // in dependency order
 	Layers   []string // subset of rules, static; empty = both
 	// Accept are an initiative's deterministic acceptance commands (run with the static layer).
-	Accept  []initiative.Accept
+	Accept []initiative.Accept
+	// Dirs overrides where a project is checked (e.g. a clean worktree of the shipped commit).
+	Dirs    map[string]string
 	Verbose io.Writer
 }
 
@@ -107,6 +109,9 @@ func Run(m *manifest.Manifest, o Options) *Report {
 		}
 		pr := ProjectReport{Name: name, OK: true, Checks: []CheckResult{}}
 		dir := m.Dir(p)
+		if d := o.Dirs[name]; d != "" {
+			dir = d
+		}
 		if !gitx.IsRepo(dir) {
 			pr.Skipped = "no clonado (corre `ws sync`)"
 			pr.OK = false
@@ -134,7 +139,7 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				if o.Verbose != nil {
 					fmt.Fprintf(o.Verbose, "· %s: %s (%s)\n", name, c.Name, c.Run)
 				}
-				r := run.Shell(c.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(c.Timeout, defaultCheckTimeout), Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
+				r := run.Shell(c.Run, run.Opts{Dir: dir, Timeout: run.ParseTimeout(c.Timeout, defaultCheckTimeout), AgentEnv: true, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
 				cr := CheckResult{Name: c.Name, Layer: c.Layer, Command: c.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
 				if r.Err != nil {
 					cr.Error = r.Err.Error()
@@ -160,9 +165,9 @@ func Run(m *manifest.Manifest, o Options) *Report {
 				var r run.Result
 				var startErr error
 				if a.Server {
-					r, startErr = verify.RunWithApp(m, p, a.Run, env, timeout)
+					r, startErr = verify.RunWithAppAt(m, p, dir, a.Run, env, timeout)
 				} else {
-					r = run.Shell(a.Run, run.Opts{Dir: dir, Timeout: timeout, Env: env})
+					r = run.Shell(a.Run, run.Opts{Dir: dir, Timeout: timeout, AgentEnv: true, Env: env})
 				}
 				cr := CheckResult{Name: "aceptación", Layer: "accept", Command: a.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK() && startErr == nil}
 				if r.Err != nil {

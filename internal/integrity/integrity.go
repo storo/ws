@@ -94,7 +94,7 @@ func HashBytes(b []byte) string {
 // UncommittedConfig returns protected configuration paths with uncommitted changes in the
 // meta-repo (modified, staged, deleted or untracked). An error means it could not be proven clean.
 func UncommittedConfig(root string) ([]string, error) {
-	r := run.Exec(run.Opts{Dir: root}, "git", "status", "--porcelain", "-z", "--untracked-files=all")
+	r := run.Git(run.Opts{Dir: root}, "status", "--porcelain", "-z", "--untracked-files=all")
 	if !r.OK() {
 		return nil, fmt.Errorf("el meta-repo debe ser un repositorio git para probar que la configuración no fue alterada: %s", strings.TrimSpace(r.Output))
 	}

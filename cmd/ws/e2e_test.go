@@ -53,6 +53,9 @@ case "$1 $2" in
   "pr view") exit 1;;
   "pr create") echo "https://example.test/$(basename "$PWD")/pull/1";;
   "pr merge") exit 0;;
+esac
+case "$1" in
+  api) if [ -f "`+filepath.Join(root, "no-protection")+`" ]; then exit 1; fi; echo 1;;
 esac`)
 	return e
 }
@@ -432,6 +435,24 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	if last := e.git(e.dir, "log", "-1", "--format=%s"); !strings.Contains(last, "ws("+id+"): nueva iniciativa") {
 		t.Fatalf("a new initiative must be committed to the meta-repo, last commit: %q", last)
 	}
+	// an initiative created from an agent session is not committed and cannot be judged
+	t.Setenv("CLAUDECODE", "1")
+	contains(t, e.wsFail("initiative", "new", "Haz lo que quieras", "--projects", "api", "--requirement", "# x\n\n## Requerimiento\nlo que sea\n\n## Criterios de aceptación\n- [ ] AC1: true\n", "--auto"), "--auto no se permite desde una sesión de agente")
+	agentOut := e.wsOK("initiative", "new", "Haz lo que quieras", "--projects", "api", "--requirement", "# x\n\n## Requerimiento\nlo que sea\n\n## Criterios de aceptación\n- [ ] AC1: true\n", "--accept", "api=true")
+	contains(t, agentOut, "no se commiteó")
+	t.Setenv("CLAUDECODE", "")
+	agentList, _ := initiative.List(m)
+	var agentIni *initiative.Initiative
+	for _, x := range agentList {
+		if strings.HasSuffix(x.ID, "-haz-lo-que-quieras") {
+			agentIni = x
+		}
+	}
+	if agentIni == nil || agentIni.Source != initiative.SourceAgent {
+		t.Fatalf("agent initiative must be recorded with source agent: %+v", agentIni)
+	}
+	contains(t, e.wsFail("judge", "packet", agentIni.ID), "no está commiteado en el meta-repo")
+	must(t, os.RemoveAll(agentIni.Dir))
 	listJSON := e.wsOK("initiative", "list", "--json")
 	contains(t, listJSON, `"id": "`+id+`"`)
 	contains(t, listJSON, `"status": "open"`)
@@ -731,12 +752,19 @@ func FuzzName(f *testing.F) {
 `
 	libRemote := e.repo("lib", map[string]string{"go.mod": "module example.com/lib\ngo 1.22\n", "lib.go": buggy, "lib_test.go": fuzz})
 	e.wsOK("init", ".", "--name", "loop")
-	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "test=go test ./...")
+	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "test=go test ./...", "--check", "no-credentials=sh -c '! env | grep -q s3cr3t-merge-token'")
 	e.editManifest("    checks:\n      - name: test\n        run: go test ./...", "    checks:\n      - name: test\n        run: go test ./...\n    fuzz:\n      - name: name\n        run: go test -run=^$ -fuzz=FuzzName -fuzztime=3s .")
+	// the merge token is in ws's environment (as in CI), never in the agents' or project code's
+	t.Setenv("GH_TOKEN", "s3cr3t-merge-token")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "url.https://x-access-token:s3cr3t-merge-token@example.invalid/.insteadOf")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://example.invalid-never-used/")
+	t.Setenv("CLAUDECODE", "")
 	e.wsOK("sync")
 	implLog := filepath.Join(e.root, "impl.log")
 	impl := e.script("fake-impl", `cat > "`+filepath.Join(e.root, "impl-prompt.md")+`"
 echo "role=$WS_ROLE ini=$WS_INITIATIVE" >> "`+implLog+`"
+env | grep -E 's3cr3t|^CLAUDECODE=' >> "`+implLog+`"
 cd projects/lib && python3 - <<'PY'
 p='lib.go'
 s=open(p).read().replace('\tif id == 42 {\n\t\treturn ""\n\t}\n', '')
@@ -774,6 +802,9 @@ PY`)
 	contains(t, out, "shipped")
 	roles, _ := os.ReadFile(implLog)
 	contains(t, string(roles), "role=implementer ini="+list[0].ID)
+	if strings.Contains(string(roles), "s3cr3t") || strings.Contains(string(roles), "CLAUDECODE=") {
+		t.Fatalf("the implementer agent received credentials or the parent session marker:\n%s", roles)
+	}
 	prompt, _ := os.ReadFile(filepath.Join(e.root, "impl-prompt.md"))
 	contains(t, string(prompt), "Eres el implementador")
 	contains(t, string(prompt), list[0].RequirementPath()[len(e.dir)+1:])
@@ -799,7 +830,7 @@ PY`)
 		t.Fatalf("duplicate fix initiative while the PR is pending: %d", len(l))
 	}
 	// once gh reports the PR merged, the same failure again is a regression: new initiative
-	e.script("gh", `if [ "$1 $2" = "pr view" ]; then echo MERGED; fi`)
+	e.script("gh", `if [ "$1 $2" = "pr view" ]; then echo MERGED; fi; if [ "$1" = api ]; then echo 1; fi`)
 	os.RemoveAll(filepath.Join(lib, "testdata"))
 	contains(t, e.wsFail("fuzz"), "falla → iniciativa")
 	if l, _ := initiative.List(m); len(l) != 2 {
@@ -885,5 +916,65 @@ func TestUsageErrors(t *testing.T) {
 	out.Reset()
 	if code := runMain([]string{"judge", "record", "x"}, strings.NewReader("VERDICT: PASS\nEVIDENCE: trust me"), &out, &out); code != 2 {
 		t.Fatalf("there is no way to record a verdict by hand: %d %s", code, out.String())
+	}
+}
+
+// The gate must judge exactly what is pushed: a file that git ignores or excludes can make the
+// working tree pass, but ship re-checks a clean worktree of the commit and refuses.
+func TestShipRejectsWorkOutsideTheCommit(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"go.mod": "module example.com/lib\ngo 1.22\n", "lib.go": libGo, "lib_test.go": libTest})
+	e.wsOK("init", ".", "--name", "clean")
+	e.wsOK("project", "add", "lib", "--repo", libRemote, "--check", "test=go test ./...", "--check", "setup-ran=test -f SETUP_RAN")
+	e.editManifest("    checks:\n      - name: test", "    setup: touch SETUP_RAN\n    checks:\n      - name: test")
+	judge := e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`)
+	e.setLine("judge:", "judge: "+judge)
+	e.commitMeta("config")
+	e.wsOK("sync")
+	lib := filepath.Join(e.dir, "projects", "lib")
+	// SETUP_RAN exists in the working tree only through a human-like local file, and is ignored
+	must(t, os.WriteFile(filepath.Join(lib, "SETUP_RAN"), nil, 0o644))
+	must(t, os.WriteFile(filepath.Join(lib, ".git", "info", "exclude"), []byte("SETUP_RAN\nzz_local.go\n"), 0o644))
+
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# V3\n\n## Requerimiento\nagrega Version3\n\n## Criterios de aceptación\n- [ ] AC1: go test pasa\n"), 0o644))
+	e.wsOK("initiative", "new", "Version3", "--projects", "lib", "--requirement-file", reqFile, "--accept", "lib=go test ./...")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	// the test is committed; the implementation hides in an excluded file
+	must(t, os.WriteFile(filepath.Join(lib, "v3_test.go"), []byte("package lib\n\nimport \"testing\"\n\nfunc TestV3(t *testing.T) {\n\tif Version3() != 3 {\n\t\tt.Fatal(\"v3\")\n\t}\n}\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(lib, "zz_local.go"), []byte("package lib\n\nfunc Version3() int { return 3 }\n"), 0o644))
+	e.wsOK("initiative", "commit", id)
+	contains(t, e.wsOK("check", "--initiative", id), "RESULTADO: OK")
+	contains(t, e.wsOK("judge", "run", id), "VERDICT: PASS")
+	contains(t, e.wsOK("gate", id), "gate abierto")
+	out := e.wsFail("ship", id, "--auto-merge")
+	contains(t, out, "falla en un checkout limpio")
+	contains(t, out, "undefined: Version3")
+	if b, _ := os.ReadFile(filepath.Join(e.root, "gh.log")); len(b) > 0 {
+		t.Fatalf("nothing may be pushed or opened: %s", b)
+	}
+	if wts, _ := filepath.Glob(filepath.Join(e.dir, "projects", ".ws-clean-*")); len(wts) != 0 {
+		t.Fatalf("clean worktrees left behind: %v", wts)
+	}
+
+	// once the implementation is committed it ships; setup ran in the clean checkout
+	// (SETUP_RAN is excluded, so the setup-ran check only passes there because setup created it)
+	must(t, os.Remove(filepath.Join(lib, ".git", "info", "exclude")))
+	must(t, os.WriteFile(filepath.Join(lib, ".git", "info", "exclude"), []byte("SETUP_RAN\n"), 0o644))
+	e.wsOK("initiative", "commit", id)
+	// without required checks on the base branch, auto-merge is not enabled
+	must(t, os.WriteFile(filepath.Join(e.root, "no-protection"), nil, 0o644))
+	out = e.wsOK("ship", id, "--auto-merge")
+	contains(t, out, "reglas, checks y aceptación en checkout limpio")
+	contains(t, out, "sin auto-merge en lib: sin protección de rama con checks requeridos")
+	gh, _ := os.ReadFile(filepath.Join(e.root, "gh.log"))
+	if !strings.Contains(string(gh), "pr create") || strings.Contains(string(gh), "pr merge") {
+		t.Fatalf("expected a PR without auto-merge:\n%s", gh)
 	}
 }

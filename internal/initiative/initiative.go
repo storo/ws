@@ -33,6 +33,7 @@ const (
 
 	SourceHuman = "human"
 	SourceFuzz  = "fuzz"
+	SourceAgent = "agent"
 
 	RequirementFile = "requirement.md"
 	MetaFile        = "initiative.yaml"
@@ -108,7 +109,10 @@ type NewOptions struct {
 	Auto        bool
 	DedupeKey   string
 	Accept      []Accept
-	Now         time.Time
+	// Commit records the spec in the meta-repo right away. Initiatives created from an agent
+	// session are not committed: a human reviews and commits them before they can be judged.
+	Commit bool
+	Now    time.Time
 }
 
 func New(m *manifest.Manifest, o NewOptions) (*Initiative, error) {
@@ -177,6 +181,9 @@ Cada criterio debe ser observable (un comando, una pantalla, un dato). El juez l
 	}
 	// The spec is committed at birth: from then on, any change to the requirement, acceptance
 	// commands, projects or lock shows up as uncommitted and closes the gate.
+	if !o.Commit {
+		return in, nil
+	}
 	return in, in.CommitSpec(m.Root, fmt.Sprintf("ws(%s): nueva iniciativa", in.ID))
 }
 
@@ -187,14 +194,14 @@ func (i *Initiative) specPaths() []string {
 // CommitSpec commits initiative.yaml and requirement.md to the meta-repo.
 func (i *Initiative) CommitSpec(root, msg string) error {
 	paths := i.specPaths()
-	add := run.Exec(run.Opts{Dir: root}, "git", append([]string{"add", "--"}, paths...)...)
+	add := run.Git(run.Opts{Dir: root}, append([]string{"add", "--"}, paths...)...)
 	if !add.OK() {
 		return fmt.Errorf("meta-repo: git add de la iniciativa: %s", strings.TrimSpace(add.Output))
 	}
-	if r := run.Exec(run.Opts{Dir: root}, "git", append([]string{"diff", "--cached", "--quiet", "--"}, paths...)...); r.ExitCode != 1 {
+	if r := run.Git(run.Opts{Dir: root}, append([]string{"diff", "--cached", "--quiet", "--"}, paths...)...); r.ExitCode != 1 {
 		return nil
 	}
-	c := run.Exec(run.Opts{Dir: root}, "git", append([]string{"commit", "-m", msg, "--"}, paths...)...)
+	c := run.Git(run.Opts{Dir: root}, append([]string{"commit", "-m", msg, "--"}, paths...)...)
 	if !c.OK() {
 		return fmt.Errorf("meta-repo: no se pudo commitear la iniciativa (%s): %s", i.ID, strings.TrimSpace(c.Output))
 	}
@@ -219,7 +226,7 @@ func (i *Initiative) spec() spec {
 // a human has not committed, keeps the gate closed.
 func (i *Initiative) SpecCommitted(root string) error {
 	show := func(rel string) (string, bool) {
-		r := run.Exec(run.Opts{Dir: root}, "git", "show", "HEAD:"+rel)
+		r := run.Git(run.Opts{Dir: root}, "show", "HEAD:"+rel)
 		return r.Stdout, r.OK()
 	}
 	paths := i.specPaths()
@@ -231,7 +238,7 @@ func (i *Initiative) SpecCommitted(root string) error {
 	if err != nil {
 		return err
 	}
-	if committedReq != req {
+	if normalizeEOL(committedReq) != normalizeEOL(req) {
 		return fmt.Errorf("%s difiere de lo commiteado en el meta-repo: el requerimiento no se reescribe sin que un humano lo revise y commitee", paths[1])
 	}
 	committedMeta, ok := show(paths[0])
@@ -367,8 +374,12 @@ func (i *Initiative) CheckRequirement() error {
 	return nil
 }
 
+// normalizeEOL makes requirement comparisons and hashes independent of CRLF/LF, which git
+// rewrites on Windows (core.autocrlf) on checkout.
+func normalizeEOL(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
 func sha(s string) string {
-	h := sha256.Sum256([]byte(s))
+	h := sha256.Sum256([]byte(normalizeEOL(s)))
 	return hex.EncodeToString(h[:])[:16]
 }
 
@@ -409,7 +420,7 @@ func (i *Initiative) RequirementHash() (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	io.WriteString(h, req)
+	io.WriteString(h, normalizeEOL(req))
 	for _, a := range i.Accept {
 		io.WriteString(h, fmt.Sprintf("\x00%s\x00%s\x00%s\x00%v\x00%v", a.Project, a.Run, a.Timeout, a.Server, sortedEnv(a.Env)))
 	}

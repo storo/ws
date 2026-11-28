@@ -1,0 +1,5 @@
+# Finales de línea LF en todas las plataformas: los requerimientos y la configuración
+# se comparan y se hashean, y Windows (core.autocrlf) no debe alterarlos.
+* text=auto eol=lf
+*.png binary
+*.webm binary

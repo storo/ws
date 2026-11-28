@@ -141,8 +141,11 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 		return fmt.Errorf("gate cerrado:\n  - %s", strings.Join(problems, "\n  - "))
 	}
 	if o.DryRun {
-		fmt.Fprintln(out, "(dry-run) ship re-verificaría (ws verify) y lanzaría un juez ciego nuevo antes de abrir PRs")
-	} else if !o.VerifiedAndJudgedInProcess {
+		fmt.Fprintln(out, "(dry-run) ship re-verificaría un checkout limpio del commit, correría ws verify y lanzaría un juez ciego nuevo antes de abrir PRs")
+	} else if problems := CleanCheckout(m, in, out); len(problems) > 0 {
+		return fmt.Errorf("gate cerrado: el commit que se va a pushear falla en un checkout limpio (¿depende de archivos ignorados, excluidos o locales?):\n  - %s", strings.Join(problems, "\n  - "))
+	}
+	if !o.DryRun && !o.VerifiedAndJudgedInProcess {
 		fmt.Fprintln(out, "· ship: re-verificando en este proceso (no se confía en evidencia registrada)")
 		evs, err := verify.Run(m, in, nil, out)
 		if err != nil {
@@ -257,7 +260,14 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 		in.PRs[name] = url
 		shipped++
 		fmt.Fprintf(out, "✓ %s: %s\n", name, url)
-		if autoMerge {
+		mergeThis := autoMerge
+		if mergeThis {
+			if ok, why := requiredChecks(dir, p.Branch); !ok {
+				fmt.Fprintf(out, "  sin auto-merge en %s: %s en %s; queda para revisión humana\n", name, why, p.Branch)
+				mergeThis = false
+			}
+		}
+		if mergeThis {
 			// Bound to the exact commit that passed the gate: anything pushed later is not merged.
 			r := run.Exec(run.Opts{Dir: dir}, "gh", "pr", "merge", url, "--auto", "--squash", "--delete-branch", "--match-head-commit", head)
 			if !r.OK() {
@@ -282,7 +292,7 @@ func Ship(m *manifest.Manifest, in *initiative.Initiative, o ShipOptions, out io
 // recordShipped commits the final initiative state (status and PR URLs) to the meta-repo.
 func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) error {
 	relDir := "initiatives/" + in.ID
-	gitm := func(args ...string) run.Result { return run.Exec(run.Opts{Dir: m.Root}, "git", args...) }
+	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
 	if r := gitm("add", "--", relDir); !r.OK() {
 		return fmt.Errorf("meta-repo: git add %s: %s", relDir, strings.TrimSpace(r.Output))
 	}
@@ -299,6 +309,85 @@ func recordShipped(m *manifest.Manifest, in *initiative.Initiative, out io.Write
 	}
 	fmt.Fprintln(out, "✓ estado shipped y URLs de PR registrados en el meta-repo")
 	return nil
+}
+
+// CleanCheckout re-runs rules, the project's setup, static checks, acceptance commands and
+// runtime verification on a fresh worktree of exactly the commit that will be pushed, so
+// files that git ignores or excludes (and anything else outside the commit) cannot make a
+// change pass. Worktrees live next to the project (projects/.ws-clean-<name>) so relative
+// paths in ws.yaml keep working.
+func CleanCheckout(m *manifest.Manifest, in *initiative.Initiative, out io.Writer) []string {
+	var problems []string
+	dirs := map[string]string{}
+	var cleanups []func()
+	defer func() {
+		for _, c := range cleanups {
+			c()
+		}
+	}()
+	for _, name := range in.Projects {
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		wt := filepath.Join(filepath.Dir(dir), ".ws-clean-"+name)
+		run.Git(run.Opts{Dir: dir}, "worktree", "remove", "--force", wt)
+		os.RemoveAll(wt)
+		run.Git(run.Opts{Dir: dir}, "worktree", "prune")
+		if r := run.Git(run.Opts{Dir: dir}, "worktree", "add", "--detach", wt, "HEAD"); !r.OK() {
+			problems = append(problems, fmt.Sprintf("%s: no se pudo crear el checkout limpio: %s", name, strings.TrimSpace(r.Output)))
+			continue
+		}
+		cleanups = append(cleanups, func() {
+			run.Git(run.Opts{Dir: dir}, "worktree", "remove", "--force", wt)
+			os.RemoveAll(wt)
+		})
+		dirs[name] = wt
+		if p.Setup != "" {
+			fmt.Fprintf(out, "· %s: setup en checkout limpio (%s)\n", name, p.Setup)
+			r := run.Shell(p.Setup, run.Opts{Dir: wt, AgentEnv: true, Timeout: 30 * time.Minute, Env: map[string]string{"WS_PROJECT": name, "WS_ROOT": m.Root}})
+			if !r.OK() {
+				problems = append(problems, fmt.Sprintf("%s: setup `%s` falla en el checkout limpio:\n%s", name, p.Setup, indent(run.Tail(r.Output, 20))))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return problems
+	}
+	fmt.Fprintln(out, "· ship: reglas, checks y aceptación en checkout limpio del commit")
+	rep := check.Run(m, check.Options{Projects: in.Projects, Accept: in.Accept, Dirs: dirs})
+	if !rep.OK {
+		problems = append(problems, "ws check en checkout limpio:\n"+indent(rep.Text()))
+	}
+	for _, name := range in.Projects {
+		p, _ := m.Project(name)
+		if p.Verify == nil {
+			continue
+		}
+		evDir, err := os.MkdirTemp("", "ws-clean-evidence-")
+		if err != nil {
+			problems = append(problems, err.Error())
+			continue
+		}
+		ev := verify.RunAt(m, in, p, dirs[name], evDir, out)
+		os.RemoveAll(evDir)
+		if !ev.OK {
+			problems = append(problems, fmt.Sprintf("%s: verify en checkout limpio:\n      - %s", name, strings.Join(ev.Problems, "\n      - ")))
+		}
+	}
+	return problems
+}
+
+// requiredChecks reports whether the PR base branch has required status checks, so that
+// auto-merge waits for the project's own CI instead of merging immediately.
+func requiredChecks(dir, branch string) (bool, string) {
+	r := run.Exec(run.Opts{Dir: dir, Timeout: time.Minute}, "gh", "api", "repos/{owner}/{repo}/branches/"+branch+"/protection/required_status_checks",
+		"--jq", "((.checks // []) | length) + ((.contexts // []) | length)")
+	if !r.OK() {
+		return false, "sin protección de rama con checks requeridos (o sin permiso para verla)"
+	}
+	if strings.TrimSpace(r.Stdout) == "0" || strings.TrimSpace(r.Stdout) == "" {
+		return false, "la protección de rama no exige checks"
+	}
+	return true, ""
 }
 
 // withoutEvidence lists changed projects with neither runtime verification nor acceptance commands.
@@ -353,7 +442,7 @@ func publishEvidence(m *manifest.Manifest, in *initiative.Initiative, dryRun boo
 		fmt.Fprintf(out, "(dry-run) meta-repo: git add %s && git commit && git push origin HEAD\n", relDir)
 		return pub, nil
 	}
-	gitm := func(args ...string) run.Result { return run.Exec(run.Opts{Dir: m.Root}, "git", args...) }
+	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
 	if r := gitm("add", "--", relDir); !r.OK() {
 		return pub, fmt.Errorf("meta-repo: git add %s: %s", relDir, strings.TrimSpace(r.Output))
 	}

@@ -23,7 +23,7 @@ import (
 var templates embed.FS
 
 // rename maps template names that cannot be stored verbatim in the module.
-var rename = map[string]string{"gitignore": ".gitignore"}
+var rename = map[string]string{"gitignore": ".gitignore", "gitattributes": ".gitattributes"}
 
 func yamlScalar(s string) string {
 	b, err := yaml.Marshal(s)
@@ -85,7 +85,7 @@ func Init(dir, name string, out io.Writer) error {
 		return err
 	}
 	if !gitx.IsRepo(dir) {
-		r := run.Exec(run.Opts{Dir: dir}, "git", "init", "-b", "main")
+		r := run.Git(run.Opts{Dir: dir}, "init", "-b", "main")
 		if !r.OK() {
 			return fmt.Errorf("git init: %s", strings.TrimSpace(r.Output))
 		}

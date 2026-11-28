@@ -121,7 +121,7 @@ func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.
 			prompt := implementerPrompt(m, in, feedback)
 			fmt.Fprintf(out, "· implementador (intento %d)\n", attempt)
 			r := run.Shell(m.Agent.Implement, run.Opts{Dir: m.Root, Stdin: strings.NewReader(prompt), Timeout: timeout, Tee: out,
-				Env: map[string]string{"WS_ROLE": "implementer", "WS_INITIATIVE": in.ID}})
+				AgentEnv: true, Env: map[string]string{"WS_ROLE": "implementer", "WS_INITIATIVE": in.ID}})
 			if r.Err != nil || r.ExitCode != 0 {
 				return result(initiative.StatusNeedsHuman, fmt.Sprintf("el agente implementador falló: exit %d %v", r.ExitCode, r.Err))
 			}

@@ -153,9 +153,17 @@ func rel(root, p string) string {
 }
 
 func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, out io.Writer) *Evidence {
+	return runProjectAt(m, in, p, m.Dir(p), runEvidenceDir(m, in, p.Name), out)
+}
+
+// RunAt verifies a project from another checkout of it (e.g. a clean worktree of the commit
+// being shipped), writing throwaway evidence to evDir. Used for pass/fail, not as the record.
+func RunAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, out io.Writer) *Evidence {
+	return runProjectAt(m, in, p, dir, evDir, out)
+}
+
+func runProjectAt(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Project, dir, evDir string, out io.Writer) *Evidence {
 	ev := &Evidence{Project: p.Name, Initiative: in.ID, Created: time.Now().UTC(), Steps: []StepEvidence{}}
-	dir := m.Dir(p)
-	evDir := runEvidenceDir(m, in, p.Name)
 	fail := func(format string, a ...any) {
 		ev.Problems = append(ev.Problems, fmt.Sprintf(format, a...))
 	}
@@ -238,7 +246,7 @@ func runProject(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Pro
 			stepEnv[k] = val
 		}
 		fmt.Fprintf(out, "· %s: verify %s (%s)\n", p.Name, s.Name, s.Run)
-		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
+		r := run.Shell(s.Run, run.Opts{Dir: dir, Env: stepEnv, AgentEnv: true, Timeout: run.ParseTimeout(s.Timeout, defaultStepTimeout)})
 		_ = os.WriteFile(filepath.Join(stepDir, "output.log"), []byte(r.Output), 0o644)
 		se := StepEvidence{Name: s.Name, Command: s.Run, ExitCode: r.ExitCode, DurationMs: r.Duration.Milliseconds(), TimedOut: r.TimedOut, OK: r.OK()}
 		if r.Err != nil {
@@ -374,11 +382,15 @@ func Validate(m *manifest.Manifest, in *initiative.Initiative, p *manifest.Proje
 // RunWithApp runs a command with the project's app started from its verify config (used by
 // UI fuzzers and their acceptance re-runs). The app must not be running already.
 func RunWithApp(m *manifest.Manifest, p *manifest.Project, line string, extra map[string]string, timeout time.Duration) (run.Result, error) {
+	return RunWithAppAt(m, p, m.Dir(p), line, extra, timeout)
+}
+
+// RunWithAppAt is RunWithApp from another checkout directory of the project.
+func RunWithAppAt(m *manifest.Manifest, p *manifest.Project, dir, line string, extra map[string]string, timeout time.Duration) (run.Result, error) {
 	v := p.Verify
 	if v == nil || v.Start == "" || v.BaseURL == "" {
 		return run.Result{}, fmt.Errorf("%s: se necesita verify.start y verify.base_url para levantar la app", p.Name)
 	}
-	dir := m.Dir(p)
 	tmp, err := os.MkdirTemp("", "ws-app-")
 	if err != nil {
 		return run.Result{}, err
@@ -417,7 +429,7 @@ func RunWithApp(m *manifest.Manifest, p *manifest.Project, line string, extra ma
 	for k, val := range extra {
 		env[k] = val
 	}
-	r := run.Shell(line, run.Opts{Dir: dir, Env: env, Timeout: timeout})
+	r := run.Shell(line, run.Opts{Dir: dir, Env: env, AgentEnv: true, Timeout: timeout})
 	if srv.exited() {
 		log, _ := os.ReadFile(filepath.Join(tmp, "server.log"))
 		r.Output += "\n\nws: la app terminó durante la ejecución (server.log):\n" + run.Tail(string(log), 30)
@@ -461,7 +473,7 @@ func startServer(line, dir string, env map[string]string, logPath string) (*serv
 	}
 	c := run.ShellCommand(context.Background(), line)
 	c.Dir = dir
-	c.Env = run.MergeEnv(env)
+	c.Env = run.AgentMergeEnv(env) // the app is code an agent may have written: no credentials
 	c.Stdout = logf
 	c.Stderr = logf
 	run.Detach(c)

@@ -78,6 +78,10 @@ func TestBashGuardIsPathAware(t *testing.T) {
 		{root, "ws initiative lock a", true},
 		{api, "git status && git diff HEAD", false},
 		{root, "ws initiative commit a", false},
+		{api, "echo zz_local.go >> .git/info/exclude", true},
+		{root, "printf x > projects/api/.git/hooks/pre-commit", true},
+		{api, "git config core.excludesFile /tmp/x", true},
+		{api, "git update-index --assume-unchanged a.go", true},
 	}
 	for _, c := range cases {
 		got := pre(t, m, "Bash", c.cwd, map[string]any{"command": c.cmd}) == ExitBlock
@@ -104,6 +108,8 @@ func TestWriteProtection(t *testing.T) {
 		"projects/api/AGENTS.md":          false,
 		"projects/api/ws.yaml":            false,
 		"projects/api/internal/rules/a.g": false,
+		"projects/api/.git/info/exclude":  true,
+		"projects/api/.GIT/hooks/x":       true,
 	}
 	for p, want := range cases {
 		got := pre(t, m, "Write", root, map[string]any{"file_path": p}) == ExitBlock

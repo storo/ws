@@ -37,6 +37,8 @@ var ProtectedConfig = []string{
 	"/.github/**",
 	"/AGENTS.md",
 	"/CLAUDE.md",
+	"/.gitignore",
+	"/.gitattributes",
 }
 
 type Manifest struct {
@@ -69,9 +71,12 @@ type Project struct {
 	Branch    string   `yaml:"branch,omitempty"`
 	Stack     string   `yaml:"stack,omitempty"`
 	DependsOn []string `yaml:"depends_on,omitempty"`
-	Checks    []Check  `yaml:"checks,omitempty"`
-	Verify    *Verify  `yaml:"verify,omitempty"`
-	Fuzz      []Fuzz   `yaml:"fuzz,omitempty"`
+	// Setup prepares a fresh checkout before checks run (e.g. `npm ci`). `ws ship` re-runs
+	// rules, checks, acceptance and verify on a clean worktree of the exact commit it pushes.
+	Setup  string  `yaml:"setup,omitempty"`
+	Checks []Check `yaml:"checks,omitempty"`
+	Verify *Verify `yaml:"verify,omitempty"`
+	Fuzz   []Fuzz  `yaml:"fuzz,omitempty"`
 }
 
 type Check struct {

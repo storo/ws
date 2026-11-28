@@ -247,7 +247,7 @@ func truncate(s string, n int) string {
 // root is a git repo, otherwise a directory walk skipping well-known build folders.
 func ListFiles(root string) ([]string, error) {
 	if isGitTop(root) {
-		r := run.Exec(run.Opts{Dir: root}, "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+		r := run.Git(run.Opts{Dir: root}, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 		if r.OK() {
 			var out []string
 			for _, f := range strings.Split(r.Stdout, "\x00") {
@@ -266,7 +266,7 @@ func ListFiles(root string) ([]string, error) {
 }
 
 func isGitTop(root string) bool {
-	r := run.Exec(run.Opts{Dir: root}, "git", "rev-parse", "--show-toplevel")
+	r := run.Git(run.Opts{Dir: root}, "rev-parse", "--show-toplevel")
 	if !r.OK() {
 		return false
 	}

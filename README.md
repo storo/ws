@@ -14,6 +14,7 @@ Basado en la pirámide de confianza de "All Code Is Slop (Except Mine)" (Lauren 
 
 ## Instalación
 
+
 ```bash
 go install ./cmd/ws          # desde este repo (deps vendorizadas, no requiere red)
 ws doctor                    # git, gh, claude, node, ws en el PATH
@@ -31,6 +32,14 @@ ws project add api --repo git@github.com:org/api.git --depends-on contracts --ch
 ws project add web --repo git@github.com:org/web.git --depends-on api --check "typecheck=npx tsc --noEmit"
 ws sync
 cd verify && npm ci && npx playwright install chromium   # verificación web
+```
+
+Proyectos con dependencias que no viven en git (p. ej. `node_modules`) declaran `setup` en `ws.yaml` para que el checkout limpio de `ws ship` las instale antes de correr los checks:
+
+```yaml
+  - name: web
+    repo: git@github.com:org/web.git
+    setup: npm ci
 ```
 
 `ws init` crea:
@@ -71,8 +80,14 @@ ws ship <id> --auto-merge       # (humano) publica evidencia en el meta-repo, pu
 
 Lo que ws impone en cualquier caso:
 
-- **El PASS que mergea lo produce el proceso que mergea**: `ws ship` no confía en la evidencia ni en los veredictos guardados en disco. Antes de abrir PRs re-ejecuta reglas, checks y criterios de aceptación, vuelve a correr `ws verify` y lanza un juez ciego nuevo. No existe `ws judge record`. `ws gate` es solo un diagnóstico.
-- **La iniciativa está commiteada**: `ws initiative new` commitea `initiative.yaml` y `requirement.md` en el meta-repo. Gate y juez exigen que el requerimiento y la especificación (proyectos, criterios de aceptación, lock, reaperturas) sean idénticos a lo commiteado. Editarlos con cualquier herramienta, o un `ws initiative lock|reopen` que no commiteó un humano, deja el gate cerrado. Los agentes no pueden commitear: el hook bloquea `git commit/push/add/reset/...` y `.claude/settings.json` los deniega.
+- **El PASS que mergea lo produce el proceso que mergea**: `ws ship` no confía en la evidencia ni en los veredictos guardados en disco. Antes de abrir PRs:
+  1. Crea un **worktree limpio de exactamente el commit que va a pushear** (`projects/.ws-clean-<nombre>`). Ahí corre el `setup` del proyecto (p. ej. `npm ci`), reglas, checks, criterios de aceptación y verify. Un archivo ignorado, excluido (`.git/info/exclude`) o sin commitear no puede hacer pasar un cambio.
+  2. Vuelve a correr `ws verify` y lanza un juez ciego nuevo.
+
+  No existe `ws judge record`. `ws gate` es solo un diagnóstico.
+- **Credenciales fuera del alcance del código que escriben los agentes**: los agentes (`agent.implement`, `agent.judge`) y todo lo que ejecuta código de los proyectos (checks, aceptación, verify, la app, fuzz) corren con un entorno sin tokens ni secretos (`*TOKEN*`, `*SECRET*`, `GH_*`, `GITHUB_*`, `GIT_CONFIG_*`, `SSH_AUTH_SOCK`, ...). Se conservan `ANTHROPIC_*` y la configuración de proveedor de Claude Code. Los `git` que corre ws desactivan los hooks de git de los repos y el hook PreToolUse bloquea escrituras en `.git/`. La plantilla de CI pasa el token solo al proceso `ws` por entorno, nunca en un gitconfig.
+- **Auto-merge solo con red de seguridad**: se activa únicamente si la rama base del proyecto tiene checks requeridos (si no, el PR queda para revisión humana) y queda atado al commit verificado (`--match-head-commit`).
+- **La iniciativa está commiteada**: `ws initiative new` commitea `initiative.yaml` y `requirement.md` en el meta-repo. Si la crea un agente, no se commitea y queda con `source: agent`: un humano la revisa y la commitea. Desde una sesión de agente no se permite `--auto`. Gate y juez exigen que el requerimiento y la especificación (proyectos, criterios de aceptación, lock, reaperturas) sean idénticos a lo commiteado. Editarlos con cualquier herramienta, o un `ws initiative lock|reopen` que no commiteó un humano, deja el gate cerrado. Los agentes no pueden commitear: el hook bloquea `git commit/push/add/reset/...` y `.claude/settings.json` los deniega.
 - **Configuración protegida**: los agentes no pueden tocar `ws.yaml`, las reglas existentes, `verify/`, `.claude/`, `.github/`, `AGENTS.md`/`CLAUDE.md` de la raíz, los requerimientos, la evidencia ni los veredictos. La protección cubre Edit/Write sin distinguir mayúsculas y comandos Bash que escriben en esas rutas, resueltas contra el cwd. El gate exige que esa configuración esté commiteada y cada veredicto guarda su hash. Las reglas nuevas y sus fixtures sí se pueden crear (`/correct`); un humano las commitea.
 - **Privilegios**: `ws ship`, `ws loop`, `ws initiative lock` y `ws initiative reopen` se niegan a correr en una sesión de agente (`CLAUDECODE`/`WS_ROLE`) y el hook los bloquea en Bash. Si un agente lo logra por otra vía, el cambio queda sin commitear y el gate sigue cerrado.
 - **Evidencia y veredicto caducan solos**: se ligan al fingerprint de cada proyecto (HEAD + diff + untracked), y el veredicto también al requerimiento, a los criterios y a la configuración protegida. `evidence.json` se contrasta con el disco: archivos exactos, incluido `output.log`, y hashes.
@@ -87,7 +102,7 @@ Lo que ws impone en cualquier caso:
 - **Criterios de aceptación deterministas**: `--accept proyecto=comando` declara comandos que deben salir con exit 0. Las iniciativas de fuzz llevan la reproducción como criterio, con la semilla fijada, así que un "fix" que no la hace pasar ni llega al juez. Mientras el PR del fix no esté mergeado, la misma falla no abre otra iniciativa. Si reaparece después del merge, es una regresión.
 - **Verify honesto**: si algo ya responde en `ready_url` antes de arrancar, falla. Si el servidor muere durante la verificación, también falla. Los dependientes se verifican en su rama base y al terminar se mata el árbol de procesos completo (`taskkill /T /F` en Windows).
 - **La evidencia llega al PR**: `ws ship` commitea y pushea `initiatives/<id>` al meta-repo, y cada PR enlaza los archivos y embebe las capturas.
-- **Windows**: los comandos se pasan a `cmd.exe /d /s /c "..."` sin re-escapar las comillas. CI en Linux, macOS y Windows.
+- **Windows**: los comandos se pasan a `cmd.exe /d /s /c "..."` sin re-escapar las comillas. Los requerimientos se comparan y se hashean sin distinguir CRLF/LF, y `ws init` escribe `.gitattributes` con `eol=lf`. CI en Linux, macOS y Windows; en Windows, `TestPortableFlow` y `TestPortableVerifyShipLoop` recorren el shell, hooks, juez, gate, verify (arranque y cierre del servidor), ship con checkout limpio y el outer loop completo.
 
 ## Reglas (corrección → check)
 

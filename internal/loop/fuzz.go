@@ -95,7 +95,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 					return findings, fmt.Errorf("fuzz %s/%s: %w", name, f.Name, err)
 				}
 			} else {
-				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, Env: map[string]string{"WS_PROJECT": name}})
+				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, AgentEnv: true, Env: map[string]string{"WS_PROJECT": name}})
 			}
 			if r.OK() {
 				fmt.Fprintf(out, "  ✓ sin fallas\n")
@@ -122,6 +122,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				Requirement: fuzzRequirement(p, f, fd),
 				Source:      initiative.SourceFuzz,
 				Auto:        true,
+				Commit:      true,
 				DedupeKey:   fd.Key,
 				// The reproduction becomes a deterministic acceptance check: the gate re-runs it.
 				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout, Server: f.Server, Env: reproEnv(fd.Output)}},

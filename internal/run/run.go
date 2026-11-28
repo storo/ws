@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,10 +30,13 @@ type Result struct {
 func (r Result) OK() bool { return r.Err == nil && r.ExitCode == 0 }
 
 type Opts struct {
-	Dir     string
-	Env     map[string]string
-	Stdin   io.Reader
-	Timeout time.Duration
+	Dir string
+	Env map[string]string
+	// AgentEnv strips credentials and the parent agent session from the inherited
+	// environment (see AgentEnviron). Every coding-agent process ws launches uses it.
+	AgentEnv bool
+	Stdin    io.Reader
+	Timeout  time.Duration
 	// Tee, if set, also receives combined output while the command runs.
 	Tee io.Writer
 }
@@ -58,6 +63,15 @@ func Shell(line string, o Opts) Result {
 	return execute(ctx, cmd, line, o)
 }
 
+// noHooks disables repository git hooks and fsmonitor for every git command ws runs: a hook
+// planted in a repo's .git must never execute inside ws, which may hold credentials.
+var noHooks = []string{"-c", "core.hooksPath=" + filepath.Join(os.TempDir(), "ws-no-git-hooks"), "-c", "core.fsmonitor=false"}
+
+// Git runs git with repository hooks disabled.
+func Git(o Opts, args ...string) Result {
+	return Exec(o, "git", append(append([]string{}, noHooks...), args...)...)
+}
+
 // Exec runs a program with arguments, without a shell.
 func Exec(o Opts, name string, args ...string) Result {
 	ctx := context.Background()
@@ -73,7 +87,11 @@ func Exec(o Opts, name string, args ...string) Result {
 
 func execute(ctx context.Context, cmd *exec.Cmd, line string, o Opts) Result {
 	cmd.Dir = o.Dir
-	cmd.Env = MergeEnv(o.Env)
+	if o.AgentEnv {
+		cmd.Env = mergeInto(AgentEnviron(os.Environ()), o.Env)
+	} else {
+		cmd.Env = MergeEnv(o.Env)
+	}
 	cmd.Stdin = o.Stdin
 	// stdout and stderr are copied by two goroutines: every shared sink must be locked,
 	// otherwise bytes.Buffer.ReadFrom races with Write and silently drops output.
@@ -121,9 +139,40 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// agentKeep are variables a coding agent needs even though they look like credentials:
+// its own model access and Claude Code provider configuration.
+var agentKeep = regexp.MustCompile(`(?i)^(ANTHROPIC_[A-Z0-9_]*|CLAUDE_CODE_USE_[A-Z0-9_]*|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CONFIG_DIR|AWS_REGION|AWS_PROFILE|CLOUD_ML_REGION|ANTHROPIC_VERTEX_PROJECT_ID)$`)
+
+// agentDrop are credentials (push/merge tokens, git credential config) and parent-session
+// markers. Removing CLAUDECODE also lets a nested `claude -p` start instead of refusing or
+// hanging when /judge runs inside a Claude Code session.
+var agentDrop = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|^GIT_CONFIG_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$|^GH_|^GITHUB_|^CLAUDECODE$|^CLAUDE_CODE_ENTRYPOINT$|^CLAUDE_CODE_SSE_PORT$|^CLAUDE_CODE_SESSION)`)
+
+// AgentEnviron filters an environment for a coding agent: no merge/push credentials, no
+// git credential config, no parent agent-session markers.
+func AgentEnviron(env []string) []string {
+	var out []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if agentKeep.MatchString(k) || !agentDrop.MatchString(k) {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// AgentMergeEnv is the filtered environment (AgentEnviron) overridden by extra.
+func AgentMergeEnv(extra map[string]string) []string {
+	return mergeInto(AgentEnviron(os.Environ()), extra)
+}
+
 // MergeEnv returns os.Environ() overridden by extra.
 func MergeEnv(extra map[string]string) []string {
-	env := os.Environ()
+	return mergeInto(os.Environ(), extra)
+}
+
+func mergeInto(env []string, extra map[string]string) []string {
+	env = append([]string{}, env...)
 	if len(extra) == 0 {
 		return env
 	}

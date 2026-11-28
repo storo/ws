@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: stable
@@ -26,11 +28,11 @@ jobs:
         run: go install "$WS_MODULE"
       - name: Clonar proyectos
         env:
-          # Token con lectura sobre los repos de los proyectos (secrets.WS_REPOS_TOKEN).
-          GH_TOKEN: ${{ secrets.WS_REPOS_TOKEN }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "git@github.com:"; fi
-          ws sync
+          # Lectura sobre los repos de los proyectos, solo por entorno (nunca en un gitconfig).
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: git@github.com:
+        run: ws sync
       - name: Autotest de reglas
         run: ws rule test
       - name: Pirámide (rules + static)

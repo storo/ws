@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/storo/ws/internal/check"
+	"github.com/storo/ws/internal/gitx"
+	"github.com/storo/ws/internal/initiative"
 	"github.com/storo/ws/internal/manifest"
 	"github.com/storo/ws/internal/rules"
 	"github.com/storo/ws/internal/workspace"
@@ -82,7 +84,7 @@ var privilegedRe = regexp.MustCompile(`(?i)(^|[\s'"(])(ship|loop)([\s'")]|$)|jud
 
 // gitWriteRe are git operations that create or move commits. Agents never run them: project
 // work is committed with `ws initiative commit`, and only a human commits the meta-repo.
-var gitWriteRe = regexp.MustCompile(`(?i)\bgit\b[^|;&]*\s(commit|push|add|reset|rebase|merge|cherry-pick|am|update-ref|replace|tag|filter-branch|filter-repo|notes|fast-import)(\s|$)`)
+var gitWriteRe = regexp.MustCompile(`(?i)\bgit\b[^|;&]*\s(commit|push|add|reset|rebase|merge|cherry-pick|am|update-ref|replace|tag|filter-branch|filter-repo|notes|fast-import|config|update-index|worktree|sparse-checkout)(\s|$)`)
 
 var gitHistoryRe = regexp.MustCompile(`(?i)\bgit\b.*\b(log|show|grep|rev-list|cat-file|reflog|stash|blame|archive|ls-tree|whatchanged)\b`)
 
@@ -156,6 +158,9 @@ func touchesProtected(m *manifest.Manifest, cwd, cmd string) (string, bool) {
 		if token == "/dev/null" || strings.EqualFold(token, "nul") {
 			return "", false
 		}
+		if t := strings.Trim(token, `"'`+"`"); t != "" && !strings.HasPrefix(t, "~") && inGitDir(absFrom(cwd, filepath.FromSlash(strings.ReplaceAll(t, "\\", "/")))) {
+			return t, true
+		}
 		rel, inWS, inProj := workspaceRel(m, cwd, token)
 		if !inWS || inProj || rel == "" || rel == "." {
 			return "", false
@@ -222,6 +227,16 @@ func containsProtected(globs []string, rel string) bool {
 	return false
 }
 
+// inGitDir reports a path inside (or naming) a .git directory.
+func inGitDir(abs string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(abs), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 func privileged(cmd string) bool {
 	for _, seg := range segmentSplit.Split(cmd, -1) {
 		if wsWordRe.MatchString(seg) && privilegedRe.MatchString(seg) {
@@ -239,6 +254,10 @@ var readTools = map[string]bool{"Read": true, "Grep": true, "Glob": true, "Noteb
 func PreTool(m *manifest.Manifest, in *Input, stderr io.Writer) int {
 	if writeTools[in.ToolName] {
 		for _, fp := range filePaths(in) {
+			if inGitDir(absFrom(in.Cwd, fp)) {
+				fmt.Fprintf(stderr, "ws: %s está dentro de un directorio .git: los agentes no tocan la configuración de git (exclude, hooks, config) porque cambia qué se verifica y qué se mergea.\n", fp)
+				return ExitBlock
+			}
 			rel, ok := relToRoot(m, absFrom(in.Cwd, fp))
 			if !ok {
 				continue
@@ -464,19 +483,32 @@ func Stop(m *manifest.Manifest, in *Input, stdout, stderr io.Writer) int {
 		os.Remove(statePath)
 		return ExitAllow
 	}
-	rep := check.Run(m, check.Options{Projects: aff.All})
+	// When the affected projects sit on an initiative branch, its acceptance commands count too.
+	var accept []initiative.Accept
+	if ini := activeInitiative(m, aff.All); ini != nil {
+		accept = ini.Accept
+	}
+	rep := check.Run(m, check.Options{Projects: aff.All, Accept: accept})
 	if rep.OK {
 		os.Remove(statePath)
 		return ExitAllow
 	}
 	var st stopState
 	if raw, err := os.ReadFile(statePath); err == nil {
-		_ = json.Unmarshal(raw, &st)
+		if err := json.Unmarshal(raw, &st); err != nil {
+			st = stopState{}
+		}
 	}
 	st.Blocks++
-	_ = os.MkdirAll(filepath.Dir(statePath), 0o755)
 	b, _ := json.Marshal(st)
-	_ = os.WriteFile(statePath, b, 0o644)
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err == nil {
+		err = os.WriteFile(statePath, b, 0o644)
+		if err != nil {
+			goto counterFailed
+		}
+	} else {
+		goto counterFailed
+	}
 	if st.Blocks > MaxStopBlocks {
 		os.Remove(statePath)
 		fmt.Fprintf(stdout, `{"systemMessage": %q}`+"\n", fmt.Sprintf("ws: los checks siguen fallando tras %d intentos del agente; se requiere revisión humana (`ws check --affected`).", MaxStopBlocks))
@@ -485,4 +517,34 @@ func Stop(m *manifest.Manifest, in *Input, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stderr, "ws: no puedes terminar todavía (intento %d/%d). `ws check --affected` falla en proyectos afectados (%s):\n\n%s",
 		st.Blocks, MaxStopBlocks, strings.Join(aff.All, ", "), rep.Text())
 	return ExitBlock
+
+counterFailed:
+	// Without a persistent counter the 3-attempt limit cannot hold: do not trap the agent in an
+	// endless loop; hand over to the human instead.
+	fmt.Fprintf(stdout, `{"systemMessage": %q}`+"\n", "ws: los checks fallan y no se pudo guardar el contador de intentos en .ws/state; se requiere revisión humana (`ws check --affected`).")
+	return ExitAllow
+}
+
+// activeInitiative returns the initiative whose branch the affected projects are on, if any.
+func activeInitiative(m *manifest.Manifest, projects []string) *initiative.Initiative {
+	list, err := initiative.List(m)
+	if err != nil {
+		return nil
+	}
+	branches := map[string]bool{}
+	for _, name := range projects {
+		p, ok := m.Project(name)
+		if !ok {
+			continue
+		}
+		if br, err := gitx.CurrentBranch(m.Dir(p)); err == nil {
+			branches[br] = true
+		}
+	}
+	for _, ini := range list {
+		if branches[ini.Branch] {
+			return ini
+		}
+	}
+	return nil
 }
