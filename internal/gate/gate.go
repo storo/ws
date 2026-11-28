@@ -132,6 +132,33 @@ func Structural(m *manifest.Manifest, in *initiative.Initiative) []string {
 			}
 		}
 	}
+	// Upstream projects (depends_on of the scope) are checked out too: they must be what will
+	// exist at merge time, i.e. clean and on their base branch.
+	inScope := map[string]bool{}
+	for _, n := range scope {
+		inScope[n] = true
+	}
+	for _, name := range fullSet(m, in) {
+		if inScope[name] {
+			continue
+		}
+		p, _ := m.Project(name)
+		dir := m.Dir(p)
+		if !gitx.IsRepo(dir) {
+			add("%s (upstream): no clonado (ws sync)", name)
+			continue
+		}
+		if br, err := gitx.CurrentBranch(dir); err != nil {
+			add("%s (upstream): %v", name, err)
+		} else if br != p.Branch {
+			add("%s (upstream): está en la rama %q y debe estar en su rama base %q: se verificaría contra código que no existirá al mergear", name, br, p.Branch)
+		}
+		if dirty, err := gitx.Dirty(dir); err != nil {
+			add("%s (upstream): no se pudo comprobar que el árbol esté limpio: %v", name, err)
+		} else if dirty {
+			add("%s (upstream): hay cambios sin commitear", name)
+		}
+	}
 	if !anyAhead {
 		add("ningún proyecto de la iniciativa tiene commits nuevos sobre su rama base")
 	}

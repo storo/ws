@@ -690,7 +690,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
     fuzz:
       - name: ui
         server: true
-        run: "curl -s --noproxy '*' \"$WS_BASE_URL/hello\" | grep -q hola && echo 'WS_REPRO_ENV: WS_FUZZ_SEED=42' && echo '✗ pageerror: boom' && exit 1"
+        run: "curl -s --noproxy '*' \"$WS_BASE_URL/hello\" | grep -q hola && echo 'WS_REPRO_ENV: WS_FUZZ_SEED=42' && echo 'WS_FINDING: pageerror: boom' && echo '✗ pageerror: boom' && exit 1"
       - name: broken
         server: true
         run: "echo 'ReferenceError in fuzzer' && exit 2"`)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/storo/ws/internal/gate"
 	"github.com/storo/ws/internal/initiative"
 	"github.com/storo/ws/internal/manifest"
 )
@@ -308,7 +309,7 @@ func TestFuzzerBreakageIsNotAFindingAndDoesNotStopOthers(t *testing.T) {
 	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
 	e.wsOK("init", ".", "--name", "fz")
 	e.wsOK("project", "add", "lib", "--repo", remote)
-	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: broken\n        run: \"exit 2\"\n      - name: missing\n        run: \"definitely-not-a-command-xyz\"\n      - name: real\n        run: \"echo 'WS_FINDING: boom' && exit 1\"")
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: broken\n        run: \"exit 2\"\n      - name: missing\n        run: \"definitely-not-a-command-xyz\"\n      - name: nodefail\n        run: \"echo 'Error: Cannot find module nope.mjs' && exit 1\"\n      - name: real\n        run: \"echo 'WS_FINDING: boom' && exit 1\"")
 	e.commitMeta("fuzz")
 	e.wsOK("sync")
 	code, out := e.ws("", "fuzz")
@@ -388,4 +389,59 @@ case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pul
 	exp := filepath.Join(e.root, "approved")
 	e.wsOK("ship", id, "--export", exp)
 	contains(t, e.wsFail("publish", exp), "CI/automatización")
+}
+
+// A project may live outside projects/ (apps/app): the clean checkout must not link the real
+// directory over it.
+func TestShipWithProjectOutsideProjectsDir(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("app", map[string]string{"README.md": "app\n"})
+	e.wsOK("init", ".", "--name", "custom")
+	e.wsOK("project", "add", "app", "--repo", remote, "--path", "apps/app", "--check", "readme=test -f README.md")
+	e.setLine("judge:", "judge: "+e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`))
+	e.commitMeta("config")
+	e.wsOK("sync")
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\nagrega X\n\n## Criterios de aceptación\n- [ ] AC1: existe X\n"), 0o644))
+	e.wsOK("initiative", "new", "X", "--projects", "app", "--requirement-file", reqFile, "--accept", "app=test -f X")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	must(t, os.WriteFile(filepath.Join(e.dir, "apps", "app", "X"), nil, 0o644))
+	e.wsOK("initiative", "commit", id)
+	e.wsOK("judge", "run", id)
+	contains(t, e.wsOK("ship", id, "--export", filepath.Join(e.root, "approved")), "aprobación exportada")
+	if st := e.git(filepath.Join(e.dir, "apps", "app"), "status", "--porcelain"); st != "" {
+		t.Fatalf("the real checkout must be untouched: %s", st)
+	}
+}
+
+// An upstream project on a stray branch would be verified against code that will not exist at merge time.
+func TestShipRefusesUpstreamOffItsBaseBranch(t *testing.T) {
+	e, id := crossEnv(t)
+	_ = id
+	e.wsOK("initiative", "new", "Solo api", "--projects", "api", "--requirement", "# x\n\n## Requerimiento\ntoca api\n\n## Criterios de aceptación\n- [ ] AC1: ok\n", "--accept", "api=true")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	var id2 string
+	for _, x := range list {
+		if x.ID != id {
+			id2 = x.ID
+		}
+	}
+	lib := filepath.Join(e.dir, "projects", "lib")
+	e.git(lib, "checkout", "-q", "-b", "stray")
+	problems := gate.Structural(m, mustLoad(t, m, id2))
+	joined := strings.Join(problems, "\n")
+	if !strings.Contains(joined, "lib (upstream): está en la rama") {
+		t.Fatalf("upstream off its base branch must close the gate:\n%s", joined)
+	}
+}
+
+func mustLoad(t *testing.T, m *manifest.Manifest, id string) *initiative.Initiative {
+	t.Helper()
+	in, err := initiative.Load(m, id)
+	must(t, err)
+	return in
 }

@@ -19,6 +19,14 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createRequire } from "node:module";
 
+// Any crash of this script is the fuzzer's own failure (exit 2), never a finding about the app.
+for (const ev of ["uncaughtException", "unhandledRejection"]) {
+  process.on(ev, (err) => {
+    console.error(`verify/fuzz.mjs: error propio (${ev}): ${err?.stack ?? err}`);
+    process.exit(2);
+  });
+}
+
 const require = createRequire(import.meta.url);
 let chromium;
 try {

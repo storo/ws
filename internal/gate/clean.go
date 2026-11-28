@@ -110,8 +110,15 @@ func CleanVerify(m *manifest.Manifest, in *initiative.Initiative, snap Snapshot,
 	if err != nil {
 		return []string{err.Error()}
 	}
+	// Top-level directories that hold projects (a project may live at apps/app) are not linked
+	// from the real workspace: its worktrees are created there instead.
+	projectTop := map[string]bool{}
+	for _, name := range m.Names() {
+		pp, _ := m.Project(name)
+		projectTop[strings.Split(filepath.ToSlash(filepath.Clean(pp.Path)), "/")[0]] = true
+	}
 	for _, e := range entries {
-		if metaSkip[e.Name()] {
+		if metaSkip[e.Name()] || projectTop[e.Name()] {
 			continue
 		}
 		src, dst := filepath.Join(m.Root, e.Name()), filepath.Join(tmp, e.Name())

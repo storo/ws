@@ -145,10 +145,10 @@ ws loop --auto-merge            # base limpia → sync → fuzz → por iniciati
 
 Fuzzers:
 
-- **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit distinto de 0 es un hallazgo.
+- **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit 1 es un hallazgo, salvo que la salida sea un fallo de herramienta (módulo o script inexistente, error de build o de sintaxis, comando no encontrado), que se trata como error del fuzzer.
 - **UI "como usuario"**: `verify/fuzz.mjs` con `server: true` levanta la app con la config de `verify` y la recorre al azar con Playwright. Hace clicks, llena campos con valores borde (vacío, 5000 caracteres, unicode, inyección), Enter, back y reload. Falla ante excepciones, `console.error`, HTTP 5xx o crash.
   - La semilla se imprime como `WS_REPRO_ENV: WS_FUZZ_SEED=<n>` y queda fijada en el criterio de aceptación del fix.
-  - Solo el exit 1 es un hallazgo. Cualquier otro resultado (exit 2 del propio fuzzer, comando inexistente, kill, timeout, falta de Playwright o del navegador) no abre iniciativa; se informa al final y los demás fuzzers y las iniciativas pendientes siguen corriendo.
+  - Los fuzzers `server: true` deben declarar su hallazgo con una línea `WS_FINDING:` además del exit 1; sin ella, un exit 1 es un fallo del fuzzer. Solo el exit 1 es un hallazgo. Cualquier otro resultado (exit 2 del propio fuzzer, comando inexistente, kill, timeout, falta de Playwright o del navegador) no abre iniciativa; se informa al final y los demás fuzzers y las iniciativas pendientes siguen corriendo.
   - Para deduplicar usa la línea `WS_FINDING: <qué falló>`, que no depende de la semilla; otros fuzzers pueden imprimirla también.
 
 ```yaml
