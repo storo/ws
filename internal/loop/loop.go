@@ -69,9 +69,12 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 			return nil, err
 		}
 	}
+	var fuzzErr error
 	if !o.NoFuzz {
+		// A broken fuzzer must not starve the initiatives already waiting: report it at the end.
 		if _, err := Fuzz(m, nil, out); err != nil {
-			return nil, err
+			fuzzErr = err
+			fmt.Fprintf(out, "! fuzz con errores (el loop continúa): %v\n", err)
 		}
 	}
 	all, err := initiative.List(m)
@@ -113,7 +116,7 @@ func Run(m *manifest.Manifest, o Options, out io.Writer) ([]Outcome, error) {
 			return outcomes, err
 		}
 	}
-	return outcomes, nil
+	return outcomes, fuzzErr
 }
 
 func process(m *manifest.Manifest, in *initiative.Initiative, o Options, out io.Writer) Outcome {

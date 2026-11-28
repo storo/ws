@@ -77,7 +77,8 @@ Juez ciego, gate y ship
   ship <id> [--auto-merge] [--dry-run] [--export DIR]
                                      (humano) fija SHAs, verifica un checkout limpio del alcance,
                                      juez nuevo; publica esos SHAs o exporta la aprobación
-  publish <dir>                      (job aislado con token) pushea SHAs aprobados y abre PRs
+  publish <dir> [--auto-merge]       (job aislado con token) pushea SHAs aprobados y abre PRs;
+                                     el auto-merge lo decide este job, no el artefacto
   publish --continue                 activa auto-merge de PRs cuyas dependencias ya se mergearon
 
 Outer loop
@@ -889,6 +890,7 @@ func cmdShip(m *manifest.Manifest, args []string, out io.Writer) error {
 func cmdPublish(m *manifest.Manifest, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	cont := fs.Bool("continue", false, "")
+	auto := fs.Bool("auto-merge", false, "")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -900,9 +902,9 @@ func cmdPublish(m *manifest.Manifest, args []string, out io.Writer) error {
 		return gate.ContinueAll(m, out)
 	}
 	if len(pos) != 1 {
-		return usagef("uso: ws publish <dir de aprobaciones> | ws publish --continue")
+		return usagef("uso: ws publish <dir de aprobaciones> [--auto-merge] | ws publish --continue")
 	}
-	return gate.Publish(m, pos[0], out)
+	return gate.Publish(m, pos[0], *auto, out)
 }
 
 func cmdFuzz(m *manifest.Manifest, args []string, out io.Writer) error {
@@ -935,9 +937,9 @@ func cmdLoop(m *manifest.Manifest, args []string, out io.Writer) error {
 	if len(pos) > 0 {
 		return usagef("loop no recibe argumentos posicionales")
 	}
-	outcomes, err := loop.Run(m, loop.Options{NoSync: *noSync, NoFuzz: *noFuzz, AutoMerge: *auto, DryRunShip: *dry, ExportDir: *export, Only: only}, out)
-	if err != nil {
-		return err
+	outcomes, runErr := loop.Run(m, loop.Options{NoSync: *noSync, NoFuzz: *noFuzz, AutoMerge: *auto, DryRunShip: *dry, ExportDir: *export, Only: only}, out)
+	if runErr != nil && outcomes == nil {
+		return runErr
 	}
 	fmt.Fprintln(out, "\nResumen:")
 	failed := false
@@ -946,6 +948,9 @@ func cmdLoop(m *manifest.Manifest, args []string, out io.Writer) error {
 		if o.Status == initiative.StatusNeedsHuman {
 			failed = true
 		}
+	}
+	if runErr != nil {
+		return runErr // e.g. a broken fuzzer: reported after the rest of the loop ran
 	}
 	if failed {
 		return errFailed

@@ -5,6 +5,7 @@ package loop
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -85,6 +86,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 		}
 	}
 	var findings []FuzzFinding
+	var broken []error // fuzzers that broke: reported, but they never stop the others
 	ran := 0
 	for _, name := range names {
 		p, _ := m.Project(name)
@@ -93,7 +95,8 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 		}
 		dir := m.Dir(p)
 		if !gitx.IsRepo(dir) {
-			return findings, fmt.Errorf("%s no está clonado (ws sync)", name)
+			broken = append(broken, fmt.Errorf("%s no está clonado (ws sync)", name))
+			continue
 		}
 		for _, f := range p.Fuzz {
 			ran++
@@ -103,7 +106,8 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 			if f.Server {
 				var err error
 				if r, err = verify.RunWithApp(m, p, f.Run, nil, timeout); err != nil {
-					return findings, fmt.Errorf("fuzz %s/%s: %w", name, f.Name, err)
+					broken = append(broken, fmt.Errorf("fuzz %s/%s: %w", name, f.Name, err))
+					continue
 				}
 			} else {
 				r = run.Shell(f.Run, run.Opts{Dir: dir, Timeout: timeout, AgentEnv: true, Env: map[string]string{"WS_PROJECT": name}})
@@ -112,9 +116,13 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				fmt.Fprintf(out, "  ✓ sin fallas\n")
 				continue
 			}
-			if f.Server && r.ExitCode == 2 {
-				// verify/fuzz.mjs convention: exit 2 means the fuzzer itself broke, not the app.
-				return findings, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio (exit 2), no se abre iniciativa:\n%s", name, f.Name, run.Tail(r.Output, 20))
+			// Only exit 1 is a finding about the app. Anything else (exit 2 by the verify/fuzz.mjs
+			// convention, command not found, killed, timeout, spawn error) means the fuzzer
+			// itself or its environment broke: no initiative, but the other fuzzers still run.
+			if r.TimedOut || r.Err != nil || r.ExitCode != 1 {
+				broken = append(broken, fmt.Errorf("fuzz %s/%s: el fuzzer falló por un error propio o del entorno (exit %d, timeout=%v), no se abre iniciativa:\n%s", name, f.Name, r.ExitCode, r.TimedOut, run.Tail(r.Output, 20)))
+				fmt.Fprintf(out, "  ! error del fuzzer (exit %d), sin iniciativa\n", r.ExitCode)
+				continue
 			}
 			fd := FuzzFinding{Project: name, Target: f.Name, Command: f.Run, ExitCode: r.ExitCode, Output: r.Output}
 			if r.TimedOut {
@@ -139,7 +147,8 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout, Server: f.Server, Env: reproEnv(fd.Output)}},
 			})
 			if err != nil {
-				return findings, err
+				broken = append(broken, fmt.Errorf("fuzz %s/%s: no se pudo abrir la iniciativa: %w", name, f.Name, err))
+				continue
 			}
 			open[fd.Key] = in.ID
 			fd.Initiative = in
@@ -150,7 +159,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 	if ran == 0 {
 		fmt.Fprintln(out, "(ningún proyecto declara fuzz en ws.yaml)")
 	}
-	return findings, nil
+	return findings, errors.Join(broken...)
 }
 
 func fuzzRequirement(p *manifest.Project, f manifest.Fuzz, fd FuzzFinding) string {

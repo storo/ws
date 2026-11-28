@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -405,7 +406,7 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 // the initiative in the meta-repo and opens the PRs (auto-merge only with evidence and required
 // checks, in dependency order). The project's own CI, required by branch protection, is the
 // deterministic gate for code this job never runs.
-func Publish(m *manifest.Manifest, dir string, out io.Writer) error {
+func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) error {
 	if err := importRecords(m, dir, out); err != nil {
 		return err
 	}
@@ -430,10 +431,10 @@ func Publish(m *manifest.Manifest, dir string, out io.Writer) error {
 		if err := json.Unmarshal(raw, &ap); err != nil {
 			return fmt.Errorf("%s: %w", apPath, err)
 		}
-		if ap.Initiative != e.Name() || len(ap.Targets) == 0 {
+		if ap.Initiative != e.Name() || !idRe.MatchString(ap.Initiative) || len(ap.Targets) == 0 {
 			return fmt.Errorf("%s: aprobación inválida", apPath)
 		}
-		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, out); err != nil {
+		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, autoMerge, out); err != nil {
 			return fmt.Errorf("%s: %w", ap.Initiative, err)
 		}
 		published++
@@ -444,19 +445,20 @@ func Publish(m *manifest.Manifest, dir string, out io.Writer) error {
 	return nil
 }
 
-func publishOne(m *manifest.Manifest, apDir string, ap Approval, out io.Writer) error {
+func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge bool, out io.Writer) error {
 	// The initiative record travels with the approval; the repositories, branches and the
 	// dependency graph come from this job's own committed ws.yaml, never from the approval.
-	dst := filepath.Join(m.Root, "initiatives", ap.Initiative)
-	if err := os.RemoveAll(dst); err != nil {
-		return err
-	}
-	if err := copyTree(filepath.Join(apDir, "initiative"), dst); err != nil {
+	dst := filepath.Join(initiative.Root(m), ap.Initiative)
+	if err := copyRecord(filepath.Join(apDir, "initiative"), dst); err != nil {
 		return err
 	}
 	in, err := initiative.Load(m, ap.Initiative)
 	if err != nil {
 		return err
+	}
+	// Nothing about where to push comes from the artifact: the branch is always ws/<id>.
+	if in.Branch != "ws/"+in.ID {
+		return fmt.Errorf("la rama de la iniciativa es %q y debe ser %q: la aprobación no decide dónde se pushea", in.Branch, "ws/"+in.ID)
 	}
 	tmp, err := os.MkdirTemp("", "ws-publish-")
 	if err != nil {
@@ -473,6 +475,9 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, out io.Writer) 
 		if !ok || !contains(in.Projects, a.Name) {
 			return fmt.Errorf("la aprobación incluye %q, que no es un proyecto de la iniciativa en ws.yaml", a.Name)
 		}
+		if in.Branch == p.Branch {
+			return fmt.Errorf("%s: la rama de la iniciativa coincide con la rama base %q", a.Name, p.Branch)
+		}
 		repoDir := filepath.Join(tmp, a.Name+".git")
 		if r := run.Git(run.Opts{}, "init", "-q", "--bare", repoDir); !r.OK() {
 			return fmt.Errorf("%s: %s", a.Name, strings.TrimSpace(r.Output))
@@ -485,8 +490,21 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, out io.Writer) 
 		if !got.OK() || strings.TrimSpace(got.Stdout) != a.SHA {
 			return fmt.Errorf("%s: el bundle apunta a %s y la aprobación a %s", a.Name, strings.TrimSpace(got.Stdout), a.SHA)
 		}
+		// The approved SHA must descend from the real base branch of this repo (fetched here) and
+		// add commits to it: it can never be the base itself or unrelated history.
+		if r := run.Git(run.Opts{Dir: repoDir, Timeout: 10 * time.Minute}, "fetch", "-q", p.Repo, p.Branch+":refs/ws/base"); !r.OK() {
+			return fmt.Errorf("%s: no se pudo leer la rama base %s de %s: %s", a.Name, p.Branch, p.Repo, strings.TrimSpace(r.Output))
+		}
+		if r := run.Git(run.Opts{Dir: repoDir}, "merge-base", "--is-ancestor", "refs/ws/base", "refs/ws/approved"); !r.OK() {
+			return fmt.Errorf("%s: el SHA aprobado %s no desciende de la rama base %s (¿cambió la base? vuelve a evaluar)", a.Name, short(a.SHA), p.Branch)
+		}
+		if r := run.Git(run.Opts{Dir: repoDir}, "rev-parse", "refs/ws/base"); strings.TrimSpace(r.Stdout) == a.SHA {
+			return fmt.Errorf("%s: el SHA aprobado es la propia rama base: no hay nada que publicar", a.Name)
+		}
+		// Evidence for auto-merge is decided by this job's own ws.yaml, not by the artifact:
+		// only a project with runtime verification configured here qualifies.
 		targets = append(targets, Target{Name: a.Name, Base: p.Branch, Branch: in.Branch, SHA: a.SHA, Deps: depsWithin(m, a.Name, set),
-			Evidence: !contains(withoutEvidence(m, in), a.Name), Dir: repoDir, Slug: slugOf(p.Repo)})
+			Evidence: p.Verify != nil, Dir: repoDir, Slug: slugOf(p.Repo)})
 		targets[len(targets)-1].Dir = "" // gh runs with --repo; the bare repo is only for pushing
 		if targets[len(targets)-1].Slug == "" {
 			return fmt.Errorf("%s: la publicación aislada necesita un repo de GitHub en ws.yaml (repo: %s)", a.Name, p.Repo)
@@ -508,7 +526,7 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, out io.Writer) 
 	if err != nil {
 		return err
 	}
-	if err := openPRs(m, in, m2Order(m, targets), body, ap.AutoMerge, pushFrom, out); err != nil {
+	if err := openPRs(m, in, m2Order(m, targets), body, autoMerge && ap.AutoMerge, pushFrom, out); err != nil {
 		return err
 	}
 	in.Status = initiative.StatusShipped
@@ -541,6 +559,44 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
+var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,100}$`)
+
+// copyRecord copies only what an initiative record legitimately holds (spec, requirement,
+// verdicts, evidence) from an artifact produced by a job that ran agents and project code.
+// Regular files only; the requirement of an initiative already in the meta-repo cannot change.
+func copyRecord(src, dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		old, e1 := os.ReadFile(filepath.Join(dst, "requirement.md"))
+		neu, e2 := os.ReadFile(filepath.Join(src, "requirement.md"))
+		if e1 == nil && (e2 != nil || string(old) != string(neu)) {
+			return fmt.Errorf("el requerimiento de %s ya existe en el meta-repo y la aprobación lo cambia", filepath.Base(dst))
+		}
+	}
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		if rel == "." {
+			return nil
+		}
+		top := strings.Split(filepath.ToSlash(rel), "/")[0]
+		if top != "initiative.yaml" && top != "requirement.md" && top != "verdicts" && top != "evidence" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		return copyFile(p, filepath.Join(dst, rel))
+	})
+}
+
 // ExportRecords copies every initiative record to dir/_initiatives for the publish job.
 func ExportRecords(m *manifest.Manifest, dir string) error {
 	src := initiative.Root(m)
@@ -560,8 +616,18 @@ func importRecords(m *manifest.Manifest, dir string, out io.Writer) error {
 	if _, err := os.Stat(src); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	if err := copyTree(src, initiative.Root(m)); err != nil {
+	ents, err := os.ReadDir(src)
+	if err != nil {
 		return err
+	}
+	for _, e := range ents {
+		if !e.IsDir() || !idRe.MatchString(e.Name()) {
+			fmt.Fprintf(out, "• registro ignorado en la aprobación: %q\n", e.Name())
+			continue
+		}
+		if err := copyRecord(filepath.Join(src, e.Name()), filepath.Join(initiative.Root(m), e.Name())); err != nil {
+			return fmt.Errorf("%s: %w", e.Name(), err)
+		}
 	}
 	gitm := func(args ...string) run.Result { return run.Git(run.Opts{Dir: m.Root}, args...) }
 	if r := gitm("add", "--", "initiatives"); !r.OK() {

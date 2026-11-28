@@ -175,18 +175,19 @@ func TestShipExportAndIsolatedPublish(t *testing.T) {
 	// the publish job has no project checkouts at all: only the meta-repo and the approval
 	must(t, os.Rename(filepath.Join(e.dir, "projects"), filepath.Join(e.root, "projects.gone")))
 	libRemote := filepath.Join(e.remote, "lib.git")
-	out = e.wsOK("publish", exp)
+	out = e.wsOK("publish", exp, "--auto-merge")
 	contains(t, out, "https://example.test/acme-lib/pull/1")
 	contains(t, out, "https://example.test/acme-api/pull/1")
 	if got := e.git(libRemote, "rev-parse", "refs/heads/ws/"+id); got != libSHA {
 		t.Fatalf("published ref must be the approved SHA %s, got %q", libSHA, got)
 	}
-	log := ghLog(e)
-	if !strings.Contains(log, "--match-head-commit "+libSHA) || strings.Count(log, "gh pr merge") != 1 {
-		t.Fatalf("publish must enable auto-merge only for the root project, pinned to its SHA:\n%s", log)
+	// evidence for auto-merge is decided by the publish job's own ws.yaml: lib has no verify
+	// there, so its PR stays for a human; api still waits behind lib
+	if log := ghLog(e); strings.Contains(log, "gh pr merge") {
+		t.Fatalf("no auto-merge without runtime verification in the publish job's own ws.yaml:\n%s", log)
 	}
 	m, _ = manifest.Load(e.dir)
-	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusShipped || in.Merge["api"] != "waiting" {
+	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusShipped || in.Merge["api"] != "waiting" || in.Merge["lib"] != "manual" {
 		t.Fatalf("after publish: status %s merge %v", in.Status, in.Merge)
 	}
 
@@ -229,4 +230,90 @@ func TestShipOnFreshCloneRunsSetupBeforeChecks(t *testing.T) {
 	out := e.wsOK("ship", id, "--export", filepath.Join(e.root, "approved"))
 	contains(t, out, "setup en checkout limpio")
 	contains(t, out, "aprobación exportada")
+}
+
+// The publish job never takes destinations or policy from the artifact it receives.
+func TestPublishRejectsTamperedApprovals(t *testing.T) {
+	e, id := crossEnv(t)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	libRemote := filepath.Join(e.remote, "lib.git")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--auto-merge", "--export", exp)
+	baseBefore := e.git(libRemote, "rev-parse", "refs/heads/main")
+	libSHA := e.git(lib, "rev-parse", "HEAD")
+	approved := filepath.Join(exp, id)
+	origYAML, _ := os.ReadFile(filepath.Join(approved, "initiative", "initiative.yaml"))
+	origAP, _ := os.ReadFile(filepath.Join(approved, "approval.json"))
+	origReq, _ := os.ReadFile(filepath.Join(approved, "initiative", "requirement.md"))
+	reset := func() {
+		must(t, os.WriteFile(filepath.Join(approved, "initiative", "requirement.md"), origReq, 0o644))
+		must(t, os.WriteFile(filepath.Join(approved, "initiative", "initiative.yaml"), origYAML, 0o644))
+		must(t, os.WriteFile(filepath.Join(approved, "approval.json"), origAP, 0o644))
+	}
+	must(t, os.Rename(filepath.Join(e.dir, "projects"), filepath.Join(e.root, "projects.gone")))
+
+	// 1. branch rewritten to the protected base branch
+	yaml := strings.Replace(string(origYAML), "branch: ws/"+id, "branch: main", 1)
+	if yaml == string(origYAML) {
+		t.Fatalf("test setup: branch line not found in\n%s", origYAML)
+	}
+	must(t, os.WriteFile(filepath.Join(approved, "initiative", "initiative.yaml"), []byte(yaml), 0o644))
+	contains(t, e.wsFail("publish", exp, "--auto-merge"), "no decide dónde se pushea")
+	if got := e.git(libRemote, "rev-parse", "refs/heads/main"); got != baseBefore {
+		t.Fatalf("the base branch must never move: %s -> %s", baseBefore, got)
+	}
+	reset()
+
+	// 2. an SHA that is the base itself, or unrelated to it
+	bad := strings.ReplaceAll(string(origAP), libSHA, baseBefore)
+	must(t, os.WriteFile(filepath.Join(approved, "approval.json"), []byte(bad), 0o644))
+	if out := e.wsFail("publish", exp); !strings.Contains(out, "bundle apunta a") {
+		t.Fatalf("unexpected: %s", out)
+	}
+	reset()
+
+	// 3. an initiative id that escapes the initiatives directory
+	must(t, os.MkdirAll(filepath.Join(exp, "_initiatives", "..x"), 0o755))
+	contains(t, e.wsOK("publish", exp), "registro ignorado")
+
+	// 4. requirement of an initiative already in the meta-repo cannot be rewritten
+	must(t, os.WriteFile(filepath.Join(approved, "initiative", "requirement.md"), []byte("# otro requerimiento\n"), 0o644))
+	contains(t, e.wsFail("publish", exp), "ya existe en el meta-repo")
+	reset()
+
+	// 5. the base moved after approval: the SHA no longer descends from it, so nothing is pushed
+	other := filepath.Join(e.root, "other")
+	e.git(e.root, "clone", "-q", libRemote, other)
+	must(t, os.WriteFile(filepath.Join(other, "NEW"), []byte("x"), 0o644))
+	e.git(other, "add", "-A")
+	e.git(other, "commit", "-qm", "base moved")
+	e.git(other, "push", "-q", "origin", "main")
+	contains(t, e.wsFail("publish", exp), "no desciende de la rama base")
+	if got := e.git(libRemote, "rev-parse", "refs/heads/ws/"+id); got != libSHA {
+		t.Fatalf("the branch must still hold only the SHA published before the base moved: %s", got)
+	}
+	if got := e.git(libRemote, "rev-parse", "refs/heads/main"); got == libSHA {
+		t.Fatal("the base branch must never take the approved SHA")
+	}
+}
+
+// A fuzzer that fails for its own reasons (any exit but 1) opens no initiative, and does not
+// stop the other fuzzers.
+func TestFuzzerBreakageIsNotAFindingAndDoesNotStopOthers(t *testing.T) {
+	e := newEnv(t)
+	remote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.wsOK("init", ".", "--name", "fz")
+	e.wsOK("project", "add", "lib", "--repo", remote)
+	e.editManifest("    repo: "+remote, "    repo: "+remote+"\n    fuzz:\n      - name: broken\n        run: \"exit 2\"\n      - name: missing\n        run: \"definitely-not-a-command-xyz\"\n      - name: real\n        run: \"echo 'WS_FINDING: boom' && exit 1\"")
+	e.commitMeta("fuzz")
+	e.wsOK("sync")
+	code, out := e.ws("", "fuzz")
+	if code == 0 {
+		t.Fatalf("broken fuzzers must make ws fuzz fail:\n%s", out)
+	}
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	if len(list) != 1 || !strings.Contains(list[0].Title, "real") {
+		t.Fatalf("only the real finding may open an initiative, got %d: %s", len(list), out)
+	}
 }

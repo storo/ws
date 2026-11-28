@@ -72,7 +72,13 @@ if (process.env.WS_FEATURE_MAP) {
   paths = [...new Set(map.features.map((f) => f.path || "/"))];
 }
 
-const origin = new URL(baseURL).origin;
+let origin;
+try {
+  origin = new URL(baseURL).origin;
+} catch (err) {
+  console.error(`verify/fuzz.mjs: WS_BASE_URL inválida (${baseURL}): ${err?.message ?? err}`);
+  process.exit(2);
+}
 let browser;
 try {
   browser = await chromium.launch();

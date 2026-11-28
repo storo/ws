@@ -69,7 +69,7 @@ ws judge run <id>               # juez nuevo (WS_ROLE=judge): solo requerimiento
 ws gate <id>                    # diagnóstico: checks, evidencia y PASS registrados sobre el código actual
 ws ship <id> --auto-merge       # (humano) fija SHAs, verifica checkout limpio del alcance, juez nuevo, push de esos SHAs + PRs enlazados
 ws ship <id> --export DIR       # igual, pero sin tocar GitHub: exporta SHAs aprobados (bundles) para un job de publicación aislado
-ws publish DIR                  # (job con token de escritura) pushea los SHAs aprobados y abre los PRs; no ejecuta código de proyectos
+ws publish DIR [--auto-merge]  # (job con token de escritura) pushea los SHAs aprobados y abre los PRs; no ejecuta código de proyectos
 ws publish --continue           # activa el auto-merge de cada PR cuando ya se mergearon los PRs de los que depende
 ```
 
@@ -81,7 +81,11 @@ Un cambio compatible entre dos repos (p. ej. `lib` publica algo y `api` lo consu
 
 - **Outer loop en CI, en dos jobs** (`ws-loop.yml`):
   - `evaluate` corre los agentes y el código de los proyectos (checks, verify, fuzz) con **solo lectura** (`WS_READ_TOKEN`). `ws loop --export` re-verifica y re-juzga en su propio proceso y deja como único resultado los SHAs aprobados, sus bundles y los registros de iniciativa.
-  - `publish` tiene el token de push/PR/merge (`WS_REPOS_TOKEN`) pero **no ejecuta agentes, node ni código de ningún proyecto**: `ws publish` empuja exactamente esos SHAs (los repos y ramas salen de su propio `ws.yaml`, no de la aprobación) y abre los PRs. El código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
+  - `publish` tiene el token de push/PR/merge (`WS_REPOS_TOKEN`) pero **no ejecuta agentes, node ni código de ningún proyecto**: `ws publish` empuja exactamente esos SHAs y abre los PRs. Del artefacto solo toma SHAs y registros; nada de lo que decide el destino o la política:
+    - Repos, rama base y evidencia salen de su propio `ws.yaml`; la rama es siempre `ws/<id>` y nunca puede ser la base.
+    - Cada SHA debe descender de la rama base real del repo (se lee de origin) y añadir commits.
+    - El auto-merge lo decide el job (`--auto-merge`) y solo aplica a proyectos con `verify` en su propio `ws.yaml`.
+    - Solo se importan `initiative.yaml`, `requirement.md`, `verdicts/` y `evidence/` de ids válidos; el requerimiento de una iniciativa ya existente no puede cambiar. El código evaluado nunca comparte proceso, entorno ni runner con el token de escritura.
   - `ws-check.yml` (corre sobre PRs y ejecuta código de proyectos) usa también solo `WS_READ_TOKEN`.
   - Como defensa adicional, en Linux el proceso `ws` se marca no-volcable (`PR_SET_DUMPABLE=0`) para que el código hijo del mismo usuario no pueda leer su entorno por `/proc/<pid>/environ`. No cubre macOS ni Windows: allí la garantía es la separación de jobs.
 - **En los repos de proyecto**: protección de rama con checks requeridos y auto-merge solo para ese token. `ws ship` ata el merge al commit exacto que pasó el gate (`--match-head-commit`), así que un push posterior al PR no se mergea solo.
@@ -142,7 +146,7 @@ Fuzzers:
 - **Cualquier comando** (fuzzing nativo de Go, property tests, etc.): exit distinto de 0 es un hallazgo.
 - **UI "como usuario"**: `verify/fuzz.mjs` con `server: true` levanta la app con la config de `verify` y la recorre al azar con Playwright. Hace clicks, llena campos con valores borde (vacío, 5000 caracteres, unicode, inyección), Enter, back y reload. Falla ante excepciones, `console.error`, HTTP 5xx o crash.
   - La semilla se imprime como `WS_REPRO_ENV: WS_FUZZ_SEED=<n>` y queda fijada en el criterio de aceptación del fix.
-  - Exit 2 significa que el propio fuzzer falló, y entonces no se abre ninguna iniciativa. Eso incluye que falte Playwright o que el navegador no arranque.
+  - Solo el exit 1 es un hallazgo. Cualquier otro resultado (exit 2 del propio fuzzer, comando inexistente, kill, timeout, falta de Playwright o del navegador) no abre iniciativa; se informa al final y los demás fuzzers y las iniciativas pendientes siguen corriendo.
   - Para deduplicar usa la línea `WS_FINDING: <qué falló>`, que no depende de la semilla; otros fuzzers pueden imprimirla también.
 
 ```yaml

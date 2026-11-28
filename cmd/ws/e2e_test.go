@@ -697,7 +697,7 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 	e.commitMeta("fuzz config")
 	out = e.wsFail("fuzz", "api")
 	contains(t, out, "falla → iniciativa")
-	contains(t, out, "el fuzzer falló por un error propio (exit 2), no se abre iniciativa")
+	contains(t, out, "el fuzzer falló por un error propio o del entorno (exit 2")
 	all, _ := initiative.List(m)
 	var fuzzed *initiative.Initiative
 	for _, x := range all {

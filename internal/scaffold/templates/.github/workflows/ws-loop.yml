@@ -116,7 +116,9 @@ jobs:
           GIT_CONFIG_KEY_1: url.https://x-access-token:${{ secrets.WS_REPOS_TOKEN }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_1: https://github.com/
         run: |
-          if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved"; fi
+          flag=""
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.auto_merge }}" = "true" ]; then flag="--auto-merge"; fi
+          if [ -d "$RUNNER_TEMP/approved" ]; then ws publish "$RUNNER_TEMP/approved" $flag; fi
           ws publish --continue
       - name: Guardar iniciativas, evidencia y veredictos
         env:
