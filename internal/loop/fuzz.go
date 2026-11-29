@@ -148,8 +148,11 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 				Requirement: fuzzRequirement(p, f, fd),
 				Source:      initiative.SourceFuzz,
 				Auto:        true,
-				Commit:      true,
-				DedupeKey:   fd.Key,
+				// Never committed by ws: a finding is a proposal. Locally it stays uncommitted
+				// until a human reviews and commits it; in isolated mode it travels in the
+				// artifact and becomes a review PR. Nothing ws pushes can carry it upstream.
+				Commit:    false,
+				DedupeKey: fd.Key,
 				// The reproduction becomes a deterministic acceptance check: the gate re-runs it.
 				Accept: []initiative.Accept{{Project: name, Run: f.Run, Timeout: f.Timeout, Server: f.Server, Env: reproEnv(fd.Output)}},
 			})
@@ -159,7 +162,7 @@ func Fuzz(m *manifest.Manifest, only []string, out io.Writer) ([]FuzzFinding, er
 			}
 			open[fd.Key] = in.ID
 			fd.Initiative = in
-			fmt.Fprintf(out, "  ✗ falla → iniciativa %s\n", in.ID)
+			fmt.Fprintf(out, "  ✗ falla → iniciativa propuesta %s (sin commitear: un humano la revisa y la commitea/mergea antes de que el loop la trabaje)\n", in.ID)
 			findings = append(findings, fd)
 		}
 	}

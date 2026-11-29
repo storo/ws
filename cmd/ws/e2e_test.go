@@ -758,6 +758,11 @@ printf 'VERDICT: PASS\nEVIDENCE: curl /hello -> hola ana\nDEFECTS: none\n'`)
 			t.Fatalf("a broken fuzzer must not open an initiative: %s", x.ID)
 		}
 	}
+	// a finding is proposed uncommitted; a human reviews and commits it
+	if st := e.git(e.dir, "status", "--porcelain", "--", "initiatives/"+fuzzed.ID); st == "" {
+		t.Fatal("a fuzz finding must not be committed by ws")
+	}
+	e.commitMeta("human reviewed the finding")
 	// removing the acceptance command (any tool) is caught against the committed spec
 	metaPath := filepath.Join(fuzzed.Dir, "initiative.yaml")
 	origMeta, _ := os.ReadFile(metaPath)

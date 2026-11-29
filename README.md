@@ -200,3 +200,10 @@ go test -race ./...
 - `ws publish` autentica el artefacto completo antes de importar nada: cada aprobación pasa la misma verificación (legible, bien formada, firma y digest del registro firmado). Si una falla, no se importa ningún registro de `_initiatives` y el meta-repo no cambia.
 - El directorio de la iniciativa debe estar limpio (sin cambios locales ni archivos sin trackear) para que `publish` aplique un registro o la publique: así nada que commitee `publish` bajo `initiatives/<id>` viene de una edición local sin revisar.
 - Una publicación fallida que devuelve la iniciativa a `in-progress` lo commitea (no deja el meta-repo sucio para el reintento).
+
+### Ciclo 9, ronda 2
+
+- Si una aprobación del artefacto no se autentica, `ws publish` no publica ninguna ni toca el meta-repo (el artefacto entero deja de ser confiable).
+- Tras una publicación rechazada, la vuelta a `in-progress` solo se commitea si el directorio de la iniciativa estaba limpio y commiteado antes de publicar.
+- Los hallazgos del fuzz nunca los commitea `ws`: en modo local quedan sin commitear hasta que un humano los revise y commitee/pushee; en modo aislado viajan en el artefacto y se convierten en un PR de revisión.
+- Un artefacto sin firmar cuyo registro dice `needs-human` no se publica.

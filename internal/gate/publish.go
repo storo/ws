@@ -649,8 +649,12 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		approvals = append(approvals, checked{apDir, ap, signed})
 	}
 	if authFailed {
-		fmt.Fprintln(out, "• hay aprobaciones que no se pudieron autenticar: no se importan los registros de iniciativas del artefacto")
-	} else if err := importRecords(m, dir, out); err != nil {
+		// An artifact with one approval that fails authentication is not trusted at all: no
+		// record is imported, nothing is published and the meta-repo is not touched.
+		fmt.Fprintln(out, "• hay aprobaciones que no se pudieron autenticar: no se importan los registros de iniciativas del artefacto ni se publica ninguna aprobación")
+		return errors.Join(failures...)
+	}
+	if err := importRecords(m, dir, out); err != nil {
 		return err
 	}
 	published := 0
@@ -662,10 +666,17 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 			fmt.Fprintf(out, "• %s: aprobación sin firmar (o job sin %s): los PRs se abren sin auto-merge, para revisión humana\n", ap.Initiative, ApprovalKeyEnv)
 			merge = false
 		}
+		// The reopen after a failure commits the initiative directory: only allowed when it was
+		// clean and committed before this publication, so everything in it was written by publish
+		// from authenticated content.
+		cleanBefore := false
+		if in, lerr := initiative.Load(m, ap.Initiative); lerr == nil {
+			cleanBefore = in.SpecCommittedAt(m.Root, "HEAD") == nil && initiativeDirClean(m, in) == nil
+		}
 		if err := publishOne(m, c.dir, ap, merge, signed, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
-			if signed { // only an authenticated approval may change the committed record
+			if signed && cleanBefore { // only an authenticated approval may change the committed record
 				reopenAfterFailedPublish(m, ap.Initiative, out)
 			}
 			continue
@@ -761,6 +772,9 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 		if in.Status == initiative.StatusNeedsHuman {
 			return fmt.Errorf("la evaluación dejó la iniciativa en needs-human: un humano debe revisarla, no se publica")
 		}
+	} else if rec, rerr := initiative.LoadAt(m, filepath.Join(apDir, "initiative"), in.ID); rerr != nil || rec.Status == initiative.StatusNeedsHuman {
+		// Unsigned content is never imported, but a stop it reports is honoured (fail-safe).
+		return fmt.Errorf("la evaluación dejó la iniciativa en needs-human (o su registro es ilegible): no se publica")
 	}
 	// Nothing about where to push comes from the artifact: the branch is always ws/<id>.
 	if in.Branch != "ws/"+in.ID {

@@ -564,16 +564,29 @@ func TestFuzzDeclaredExitMentioningFilesIsStillAFinding(t *testing.T) {
 }
 
 // One broken approval does not stop the rest from publishing; its error is reported.
-func TestPublishContinuesAfterABadApproval(t *testing.T) {
-	e, id := crossEnv(t)
-	exp := filepath.Join(e.root, "approved")
-	e.wsOK("ship", id, "--export", exp)
-	bad := filepath.Join(exp, "aaa-bad")
-	must(t, os.MkdirAll(bad, 0o755))
-	must(t, os.WriteFile(filepath.Join(bad, "approval.json"), []byte("{not json"), 0o644))
-	out := e.wsFail("publish", exp)
-	contains(t, out, "aaa-bad")
-	contains(t, out, "https://example.test/acme-lib/pull/1")
+// One approval that fails authentication makes the whole artifact untrusted: nothing is
+// published and the meta-repo does not move, signed or unsigned.
+func TestPublishRefusesTheWholeArtifactOnABadApproval(t *testing.T) {
+	for _, signed := range []bool{true, false} {
+		t.Run(fmt.Sprint("signed=", signed), func(t *testing.T) {
+			if signed {
+				t.Setenv("WS_APPROVAL_KEY", "k-whole2")
+			}
+			e, id := crossEnv(t)
+			e.commitMeta("committed")
+			exp := filepath.Join(e.root, "approved")
+			e.wsOK("ship", id, "--export", exp)
+			head := e.git(e.dir, "rev-parse", "HEAD")
+			bad := filepath.Join(exp, "aaa-bad")
+			must(t, os.MkdirAll(bad, 0o755))
+			must(t, os.WriteFile(filepath.Join(bad, "approval.json"), []byte("{not json"), 0o644))
+			out := e.wsFail("publish", exp)
+			contains(t, out, "aaa-bad")
+			if strings.Contains(ghLog(e), "pr create") || e.git(e.dir, "rev-parse", "HEAD") != head {
+				t.Fatalf("an artifact with a bad approval published or moved the meta-repo:\n%s\n%s", out, ghLog(e))
+			}
+		})
+	}
 }
 
 // Setup runs again when a lockfile changes, not only when the setup command does.
@@ -1426,5 +1439,44 @@ func TestImportDoesNotCommitLocalEditsInTheInitiativeDir(t *testing.T) {
 	_, _ = e.ws("", "publish", exp)
 	if out := e.git(e.dir, "log", "--all", "--name-only", "--format="); strings.Contains(out, "local-wip.txt") {
 		t.Fatalf("a local edit was committed by publish:\n%s", out)
+	}
+}
+
+// A refused publication (uncommitted spec or dirty directory) never commits that directory on
+// its way back to in-progress.
+func TestRefusedPublishDoesNotCommitLocalEditsWhenReopening(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-reopen")
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	yp := filepath.Join(e.dir, "initiatives", id, "initiative.yaml")
+	raw, _ := os.ReadFile(yp)
+	must(t, os.WriteFile(yp, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: approved")), 0o644))
+	e.commitMeta("approved")
+	head := e.git(e.dir, "rev-parse", "HEAD")
+	must(t, os.MkdirAll(filepath.Join(e.dir, "initiatives", id, "evidence"), 0o755))
+	must(t, os.WriteFile(filepath.Join(e.dir, "initiatives", id, "evidence", "local-wip.txt"), []byte("mine"), 0o644))
+	rq := filepath.Join(e.dir, "initiatives", id, "requirement.md")
+	rb, _ := os.ReadFile(rq)
+	must(t, os.WriteFile(rq, append(rb, []byte("\ninjected\n")...), 0o644))
+	_, _ = e.ws("", "publish", exp)
+	if e.git(e.dir, "rev-parse", "HEAD") != head {
+		t.Fatalf("a refused publish committed local edits:\n%s", e.git(e.dir, "log", "--stat", "-2"))
+	}
+}
+
+// An unsigned artifact whose own record says needs-human is not published.
+func TestUnsignedNeedsHumanRecordIsNotPublished(t *testing.T) {
+	e, id := crossEnv(t) // WS_ALLOW_UNSIGNED=1, no key
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	yp := filepath.Join(exp, id, "initiative", "initiative.yaml")
+	raw, _ := os.ReadFile(yp)
+	must(t, os.WriteFile(yp, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: needs-human")), 0o644))
+	contains(t, e.wsFail("publish", exp), "needs-human")
+	if strings.Contains(ghLog(e), "pr create") {
+		t.Fatalf("published an unsigned needs-human evaluation:\n%s", ghLog(e))
 	}
 }

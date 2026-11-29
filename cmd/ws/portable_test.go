@@ -456,6 +456,13 @@ func TestPortableVerifyShipLoop(t *testing.T) {
 		c.Close()
 		t.Fatal("the app started for fuzzing is still running")
 	}
+	// a finding is only proposed: a human reviews and commits it
+	if out, err := exec.Command("git", "-C", ws, "add", "-A", "initiatives").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", ws, "commit", "-qm", "human reviewed the finding").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v %s", err, out)
+	}
 	// a requirement checked out with CRLF (Windows core.autocrlf) is the same requirement
 	reqPath := filepath.Join(list[0].Dir, "requirement.md")
 	req, _ := os.ReadFile(reqPath)
