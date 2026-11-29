@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -463,6 +464,26 @@ func (i *Initiative) RequirementHash() (string, error) {
 	for _, a := range i.Accept {
 		io.WriteString(h, fmt.Sprintf("\x00%s\x00%s\x00%s\x00%v\x00%v", a.Project, a.Run, a.Timeout, a.Server, sortedEnv(a.Env)))
 	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
+}
+
+// SpecHash covers the whole specification a verdict is given for: the requirement and the
+// acceptance commands (RequirementHash) plus every spec field of initiative.yaml (projects,
+// title, auto, source, branch, lock, reopen...). Any change to them after an evaluation makes
+// its approval stale.
+func (i *Initiative) SpecHash() (string, error) {
+	req, err := i.RequirementHash()
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(i.spec())
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	io.WriteString(h, req)
+	h.Write([]byte{0})
+	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 

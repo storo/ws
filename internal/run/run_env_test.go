@@ -33,14 +33,17 @@ func TestProjectEnvironStripsCommonCredentialNames(t *testing.T) {
 	for _, k := range gone {
 		in = append(in, k+"=sekret")
 	}
-	in = append(in, "PATH=/bin", "HOME=/h", "GOPATH=/go", "LANG=C", "TERM=x")
+	in = append(in, "PATH=/bin", "HOME=/h", "GOPATH=/go", "LANG=C", "TERM=x", "GIT_AUTHOR_NAME=a", "GIT_COMMITTER_EMAIL=c@x")
 	got := strings.Join(ProjectEnviron(in), "\n")
 	for _, k := range gone {
 		if strings.Contains(got, k+"=") {
 			t.Errorf("project env still contains %s", k)
 		}
 	}
-	for _, kept := range []string{"PATH=/bin", "HOME=/h", "GOPATH=/go", "LANG=C", "TERM=x"} {
+	if strings.Contains(strings.Join(gitLocalEnviron([]string{"GIT_AUTHOR_NAME=a"}), ""), "GIT_AUTHOR_NAME") == false {
+		t.Error("ws's own git commits lost the author identity")
+	}
+	for _, kept := range []string{"PATH=/bin", "HOME=/h", "GOPATH=/go", "LANG=C", "TERM=x", "GIT_AUTHOR_NAME=a", "GIT_COMMITTER_EMAIL=c@x"} {
 		if !strings.Contains(got, kept) {
 			t.Errorf("project env lost %s", kept)
 		}

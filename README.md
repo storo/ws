@@ -207,3 +207,10 @@ go test -race ./...
 - Tras una publicación rechazada, la vuelta a `in-progress` solo se commitea si el directorio de la iniciativa estaba limpio y commiteado antes de publicar.
 - Los hallazgos del fuzz nunca los commitea `ws`: en modo local quedan sin commitear hasta que un humano los revise y commitee/pushee; en modo aislado viajan en el artefacto y se convierten en un PR de revisión.
 - Un artefacto sin firmar cuyo registro dice `needs-human` no se publica.
+
+### Ciclo 9, ronda 3
+
+- La aprobación lleva `SpecHash`: requerimiento, criterios de aceptación y todos los campos de la especificación (proyectos, título, `auto`, origen, rama, lock, reapertura). Cualquier cambio después de evaluar invalida la aprobación.
+- La guarda de CI rechaza también `.github` en sí (archivo o symlink), no solo rutas bajo `.github/`.
+- `publish` reemplaza `ws/<id>` con `--force-with-lease` sobre el valor leído en el remoto: una re-evaluación tras una publicación fallida (rama reconstruida desde la base) ya no queda rechazada como non-fast-forward para siempre.
+- La identidad de commit (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) se conserva en los comandos git de ws; no es una credencial.

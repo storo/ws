@@ -419,6 +419,38 @@ case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pul
 	contains(t, e.wsFail("publish", exp), "CI/automatización")
 }
 
+// .github itself (a symlink to another directory) is a CI change, not only paths under it.
+func TestPublishRefusesADotGithubSymlink(t *testing.T) {
+	t.Setenv("WS_ALLOW_UNSIGNED", "1")
+	e := newEnv(t)
+	libRemote := e.repo("lib", map[string]string{"README.md": "lib\n"})
+	e.script("gh", `echo "gh $*" >> "`+filepath.Join(e.root, "gh.log")+`"
+case "$1 $2" in "pr view") exit 1;; "pr create") echo https://example.test/x/pull/1;; esac`)
+	e.wsOK("init", ".", "--name", "ci")
+	e.wsOK("project", "add", "lib", "--repo", libRemote)
+	e.setLine("judge:", "judge: "+e.script("pass-judge", `cat >/dev/null; printf 'VERDICT: PASS\nEVIDENCE: ok\nDEFECTS: none\n'`))
+	e.commitMeta("config")
+	e.wsOK("sync")
+	reqFile := filepath.Join(e.root, "req.md")
+	must(t, os.WriteFile(reqFile, []byte("# X\n\n## Requerimiento\ncambia el workflow\n\n## Criterios de aceptación\n- [ ] AC1: existe el workflow\n"), 0o644))
+	e.wsOK("initiative", "new", "X", "--projects", "lib", "--requirement-file", reqFile, "--accept", "lib=test -f .github/workflows/x.yml")
+	m, _ := manifest.Load(e.dir)
+	list, _ := initiative.List(m)
+	id := list[0].ID
+	e.wsOK("initiative", "start", id)
+	lib := filepath.Join(e.dir, "projects", "lib")
+	must(t, os.MkdirAll(filepath.Join(lib, "ci", "workflows"), 0o755))
+	must(t, os.WriteFile(filepath.Join(lib, "ci", "workflows", "x.yml"), []byte("on: push\n"), 0o644))
+	if err := os.Symlink("ci", filepath.Join(lib, ".github")); err != nil {
+		t.Skipf("symlinks not available: %v", err)
+	}
+	e.wsOK("initiative", "commit", id)
+	e.wsOK("judge", "run", id)
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	contains(t, e.wsFail("publish", exp), "CI/automatización")
+}
+
 // git quotes non-ASCII paths unless -z is used: the CI guard must not be bypassed by them.
 func TestPublishRefusesCIChangesWithNonASCIIPath(t *testing.T) {
 	t.Setenv("WS_ALLOW_UNSIGNED", "1")
@@ -1478,5 +1510,54 @@ func TestUnsignedNeedsHumanRecordIsNotPublished(t *testing.T) {
 	contains(t, e.wsFail("publish", exp), "needs-human")
 	if strings.Contains(ghLog(e), "pr create") {
 		t.Fatalf("published an unsigned needs-human evaluation:\n%s", ghLog(e))
+	}
+}
+
+// Any spec field changed after the evaluation (here the title; projects, auto... alike) makes
+// the approval stale.
+func TestPublishRefusesAnySpecFieldChangedAfterEvaluate(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-spec")
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	yp := filepath.Join(e.dir, "initiatives", id, "initiative.yaml")
+	raw, _ := os.ReadFile(yp)
+	changed := regexp.MustCompile(`(?m)^title:.*$`).ReplaceAllString(string(raw), "title: Otro alcance")
+	if changed == string(raw) {
+		t.Fatal("test setup: no title line")
+	}
+	must(t, os.WriteFile(yp, []byte(changed), 0o644))
+	e.commitMeta("a human changed the spec")
+	contains(t, e.wsFail("publish", exp), "cambió desde que se evaluó")
+	if strings.Contains(ghLog(e), "pr create") {
+		t.Fatalf("a stale approval was published:\n%s", ghLog(e))
+	}
+}
+
+// A re-evaluation after a failed publication rebuilds ws/<id> from the base: its approved SHA
+// does not descend from what the earlier attempt pushed, and publish still replaces it.
+func TestPublishReplacesTheBranchLeftByAnEarlierAttempt(t *testing.T) {
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	libRemote := filepath.Join(e.remote, "lib.git")
+	other := filepath.Join(e.root, "earlier")
+	e.git(e.root, "clone", "-q", libRemote, other)
+	must(t, os.WriteFile(filepath.Join(other, "EARLIER"), []byte("x"), 0o644))
+	e.git(other, "add", "-A")
+	e.git(other, "commit", "-qm", "an earlier attempt")
+	e.git(other, "push", "-q", "origin", "HEAD:refs/heads/ws/"+id)
+	e.wsOK("publish", exp)
+	var ap gate.Approval
+	raw, _ := os.ReadFile(filepath.Join(exp, id, "approval.json"))
+	must(t, json.Unmarshal(raw, &ap))
+	for _, a := range ap.Targets {
+		if a.Name == "lib" {
+			if got := e.git(libRemote, "rev-parse", "refs/heads/ws/"+id); got != a.SHA {
+				t.Fatalf("ws/%s should be the approved %s, got %s", id, a.SHA, got)
+			}
+		}
 	}
 }

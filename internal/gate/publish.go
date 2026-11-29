@@ -588,7 +588,7 @@ func Export(m *manifest.Manifest, in *initiative.Initiative, targets []Target, a
 	if err != nil {
 		return err
 	}
-	specHash, err := in.RequirementHash()
+	specHash, err := in.SpecHash()
 	if err != nil {
 		return err
 	}
@@ -754,7 +754,7 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 	if err := initiativeDirClean(m, in); err != nil {
 		return fmt.Errorf("%w: publish no los commitea; commitéalos o descártalos antes de publicar", err)
 	}
-	cur, herr := in.RequirementHash()
+	cur, herr := in.SpecHash()
 	if herr != nil {
 		return herr
 	}
@@ -828,7 +828,8 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 		} else {
 			for _, f := range strings.Split(r.Stdout, "\x00") {
 				low := strings.ToLower(strings.TrimSpace(f))
-				if strings.HasPrefix(low, ".github/") || strings.HasPrefix(low, ".gitlab") || low == ".gitlab-ci.yml" {
+				// ".github" itself (a file or a symlink) counts too, not only paths below it.
+				if low == ".github" || strings.HasPrefix(low, ".github/") || strings.HasPrefix(low, ".gitlab") {
 					return fmt.Errorf("%s: el SHA aprobado modifica %s; los cambios de CI/automatización no se publican sin revisión humana (hazlo con ws ship local)", a.Name, f)
 				}
 			}
@@ -844,7 +845,23 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 	}
 	pushFrom := func(t Target) error {
 		p, _ := m.Project(t.Name)
-		r := run.Git(run.Opts{Dir: filepath.Join(tmp, t.Name+".git"), Timeout: 10 * time.Minute}, "push", "-q", p.Repo, t.SHA+":refs/heads/"+t.Branch)
+		bare := filepath.Join(tmp, t.Name+".git")
+		// ws/<id> belongs to ws. A re-evaluation after a failed publication rebuilds the branch from
+		// the base, so its approved SHA need not descend from what an earlier attempt pushed: the
+		// branch is replaced, but only from the value read just now (lease), never blindly.
+		ref := "refs/heads/" + t.Branch
+		ls := run.Git(run.Opts{Dir: bare, Timeout: 2 * time.Minute}, "ls-remote", p.Repo, ref)
+		if !ls.OK() {
+			return fmt.Errorf("ls-remote: %s", strings.TrimSpace(ls.Output))
+		}
+		seen := ""
+		if f := strings.Fields(ls.Stdout); len(f) >= 2 && f[1] == ref {
+			seen = f[0]
+		}
+		if seen == t.SHA {
+			return nil
+		}
+		r := run.Git(run.Opts{Dir: bare, Timeout: 10 * time.Minute}, "push", "-q", "--force-with-lease="+ref+":"+seen, p.Repo, t.SHA+":"+ref)
 		if !r.OK() {
 			return errors.New(strings.TrimSpace(r.Output))
 		}
@@ -1097,10 +1114,10 @@ func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Init
 		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto es ilegible, se ignora: %v\n", prev.ID, err)
 		return false, nil
 	}
-	if ah, e1 := art.RequirementHash(); e1 != nil {
+	if ah, e1 := art.SpecHash(); e1 != nil {
 		fmt.Fprintf(os.Stderr, "! %s: el registro del artefacto no tiene requerimiento legible, se ignora: %v\n", prev.ID, e1)
 		return false, nil
-	} else if ph, e2 := prev.RequirementHash(); e2 != nil || ah != ph {
+	} else if ph, e2 := prev.SpecHash(); e2 != nil || ah != ph {
 		fmt.Fprintf(os.Stderr, "! %s: la especificación del artefacto no es la commiteada, se ignora su registro\n", prev.ID)
 		return false, nil
 	}

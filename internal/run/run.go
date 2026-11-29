@@ -87,7 +87,7 @@ func gitLocalEnviron(env []string) []string {
 	var out []string
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
-		if !agentDrop.MatchString(k) && !gitSecret.MatchString(k) {
+		if gitIdentity.MatchString(k) || (!agentDrop.MatchString(k) && !gitSecret.MatchString(k)) {
 			out = append(out, kv)
 		}
 	}
@@ -219,13 +219,17 @@ var agentKeep = regexp.MustCompile(`(?i)^(ANTHROPIC_[A-Z0-9_]*|CLAUDE_CODE_USE_[
 // hanging when /judge runs inside a Claude Code session.
 var agentDrop = regexp.MustCompile(`(?i)(TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|APPROVAL_KEY|PAT($|_|[0-9])|JWT|AUTH|COOKIE|KEY|PASS|^DOCKER_CONFIG$|^GIT_CONFIG_|^GIT_ASKPASS$|^SSH_AUTH_SOCK$|^GH_|^GITHUB_|^CLAUDECODE$|^CLAUDE_CODE_ENTRYPOINT$|^CLAUDE_CODE_SSE_PORT$|^CLAUDE_CODE_SESSION)`)
 
+// gitIdentity is the commit author/committer identity: not a credential, though "AUTHOR"
+// contains "AUTH". GIT_CONFIG_GLOBAL stays dropped (a config file can hold credentials).
+var gitIdentity = regexp.MustCompile(`^GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)$`)
+
 // AgentEnviron filters an environment for a coding agent: no merge/push credentials, no
 // git credential config, no parent agent-session markers.
 func AgentEnviron(env []string) []string {
 	var out []string
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
-		if agentKeep.MatchString(k) || !agentDrop.MatchString(k) {
+		if agentKeep.MatchString(k) || gitIdentity.MatchString(k) || !agentDrop.MatchString(k) {
 			out = append(out, kv)
 		}
 	}
