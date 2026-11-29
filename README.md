@@ -194,3 +194,9 @@ go test -race ./...
 - La guarda de cambios de CI lee el diff con `-z`: rutas no ASCII (`.github/workflows/é.yml`) ya no esquivan el rechazo.
 - `publish` exige que la especificación esté commiteada tal cual (`SpecCommittedAt(HEAD)`); un registro del artefacto no se aplica sobre una spec local sin commitear, y la importación solo commitea `initiative.yaml`, `verdicts/` y `evidence/` de lo que realmente importó.
 - Si alguna aprobación del artefacto falla la autenticación, no se importa ningún registro de `_initiatives`.
+
+### Ciclo 9
+
+- `ws publish` autentica el artefacto completo antes de importar nada: cada aprobación pasa la misma verificación (legible, bien formada, firma y digest del registro firmado). Si una falla, no se importa ningún registro de `_initiatives` y el meta-repo no cambia.
+- El directorio de la iniciativa debe estar limpio (sin cambios locales ni archivos sin trackear) para que `publish` aplique un registro o la publique: así nada que commitee `publish` bajo `initiatives/<id>` viene de una edición local sin revisar.
+- Una publicación fallida que devuelve la iniciativa a `in-progress` lo commitea (no deja el meta-repo sucio para el reintento).

@@ -619,20 +619,34 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 	if err != nil {
 		return err
 	}
-	// Nothing is written to the meta-repo before the WHOLE artifact is authenticated: if any
-	// approval fails verification, the records that travel with it are not imported either.
+	// Nothing is written to the meta-repo before the WHOLE artifact is authenticated: every
+	// approval passes the same check (readable, well-formed, signature, signed record digest)
+	// before any record is imported. If one fails, no record of the artifact is imported.
+	type checked struct {
+		dir    string
+		ap     Approval
+		signed bool
+	}
+	var approvals []checked
+	var failures []error
 	authFailed := false
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), "_") {
 			continue
 		}
-		raw, rerr := os.ReadFile(filepath.Join(dir, e.Name(), "approval.json"))
-		if rerr != nil {
+		apDir := filepath.Join(dir, e.Name())
+		ap, signed, found, aerr := authenticateApproval(apDir, e.Name())
+		if !found {
 			continue
 		}
-		if _, verr := verifyApproval(filepath.Join(dir, e.Name()), raw); verr != nil {
+		if aerr != nil {
 			authFailed = true
+			failures = append(failures, fmt.Errorf("%s: %w", e.Name(), aerr))
+			// e.Name() is attacker-controlled text: nothing in the meta-repo is touched on its account.
+			fmt.Fprintf(out, "✗ %s: %v\n", e.Name(), aerr)
+			continue
 		}
+		approvals = append(approvals, checked{apDir, ap, signed})
 	}
 	if authFailed {
 		fmt.Fprintln(out, "• hay aprobaciones que no se pudieron autenticar: no se importan los registros de iniciativas del artefacto")
@@ -640,52 +654,15 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		return err
 	}
 	published := 0
-	var failures []error
-	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), "_") {
-			continue
-		}
-		apPath := filepath.Join(dir, e.Name(), "approval.json")
-		raw, err := os.ReadFile(apPath)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		var ap Approval
-		if err := json.Unmarshal(raw, &ap); err != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", apPath, err))
-			continue
-		}
-		if ap.Initiative != e.Name() || !idRe.MatchString(ap.Initiative) || len(ap.Targets) == 0 {
-			failures = append(failures, fmt.Errorf("%s: aprobación inválida", apPath))
-			continue
-		}
+	for _, c := range approvals {
+		ap, signed := c.ap, c.signed
 		// One bad approval must not keep the others from publishing: errors are collected.
-		signed, verr := verifyApproval(filepath.Join(dir, e.Name()), raw)
-		if verr != nil {
-			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, verr))
-			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, verr)
-			// Authentication failed: ap.Initiative is attacker-controlled text, so nothing in the
-			// meta-repo is touched on its account.
-			continue
-		}
 		merge := autoMerge
 		if autoMerge && !signed {
 			fmt.Fprintf(out, "• %s: aprobación sin firmar (o job sin %s): los PRs se abren sin auto-merge, para revisión humana\n", ap.Initiative, ApprovalKeyEnv)
 			merge = false
 		}
-		if signed {
-			if d, derr := treeDigest(filepath.Join(dir, e.Name(), "initiative")); derr != nil || d != ap.Record {
-				err := fmt.Errorf("el registro de la iniciativa no coincide con el firmado en la aprobación")
-				failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
-				fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
-				continue
-			}
-		}
-		if err := publishOne(m, filepath.Join(dir, e.Name()), ap, merge, signed, out); err != nil {
+		if err := publishOne(m, c.dir, ap, merge, signed, out); err != nil {
 			fmt.Fprintf(out, "✗ %s: %v\n", ap.Initiative, err)
 			failures = append(failures, fmt.Errorf("%s: %w", ap.Initiative, err))
 			if signed { // only an authenticated approval may change the committed record
@@ -699,6 +676,52 @@ func Publish(m *manifest.Manifest, dir string, autoMerge bool, out io.Writer) er
 		fmt.Fprintln(out, "(no hay aprobaciones que publicar)")
 	}
 	return errors.Join(failures...)
+}
+
+// initiativeDirClean fails if the initiative directory has uncommitted or untracked changes:
+// the publish job commits that directory, and must never sweep in an edit nobody reviewed.
+func initiativeDirClean(m *manifest.Manifest, in *initiative.Initiative) error {
+	rel, err := filepath.Rel(m.Root, in.Dir)
+	if err != nil {
+		return err
+	}
+	r := run.Git(run.Opts{Dir: m.Root}, "status", "--porcelain", "--untracked-files=all", "--", filepath.ToSlash(rel))
+	if !r.OK() {
+		return fmt.Errorf("meta-repo: git status: %s", strings.TrimSpace(r.Output))
+	}
+	if strings.TrimSpace(r.Stdout) != "" {
+		return fmt.Errorf("hay cambios locales sin commitear en %s", filepath.ToSlash(rel))
+	}
+	return nil
+}
+
+// authenticateApproval reads and checks one exported approval: found is false only when the
+// directory holds no approval.json at all; any other problem (unreadable, malformed, id
+// mismatch, bad signature, signed record digest mismatch) is an authentication failure.
+func authenticateApproval(apDir, name string) (ap Approval, signed, found bool, err error) {
+	raw, rerr := os.ReadFile(filepath.Join(apDir, "approval.json"))
+	if errors.Is(rerr, fs.ErrNotExist) {
+		return ap, false, false, nil
+	}
+	if rerr != nil {
+		return ap, false, true, fmt.Errorf("aprobación ilegible: %w", rerr)
+	}
+	if err := json.Unmarshal(raw, &ap); err != nil {
+		return ap, false, true, fmt.Errorf("aprobación inválida: %w", err)
+	}
+	if ap.Initiative != name || !idRe.MatchString(ap.Initiative) || len(ap.Targets) == 0 {
+		return ap, false, true, fmt.Errorf("aprobación inválida")
+	}
+	signed, verr := verifyApproval(apDir, raw)
+	if verr != nil {
+		return ap, false, true, verr
+	}
+	if signed {
+		if d, derr := treeDigest(filepath.Join(apDir, "initiative")); derr != nil || d != ap.Record {
+			return ap, false, true, fmt.Errorf("el registro de la iniciativa no coincide con el firmado en la aprobación")
+		}
+	}
+	return ap, signed, true, nil
 }
 
 func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, signed bool, out io.Writer) error {
@@ -716,6 +739,9 @@ func publishOne(m *manifest.Manifest, apDir string, ap Approval, autoMerge, sign
 	}
 	if err := in.SpecCommittedAt(m.Root, "HEAD"); err != nil {
 		return fmt.Errorf("la especificación de %s no está commiteada tal cual en el meta-repo: %w", in.ID, err)
+	}
+	if err := initiativeDirClean(m, in); err != nil {
+		return fmt.Errorf("%w: publish no los commitea; commitéalos o descártalos antes de publicar", err)
 	}
 	cur, herr := in.RequirementHash()
 	if herr != nil {
@@ -1017,6 +1043,10 @@ func reopenAfterFailedPublish(m *manifest.Manifest, id string, out io.Writer) {
 		fmt.Fprintf(out, "! %s: no se pudo devolver la iniciativa a in-progress: %v\n", id, err)
 		return
 	}
+	if err := recordState(m, in, "publicación fallida, vuelve a in-progress", out); err != nil {
+		fmt.Fprintf(out, "! %s: no se pudo devolver la iniciativa a in-progress: %v\n", id, err)
+		return
+	}
 	fmt.Fprintf(out, "• %s: la publicación falló; la iniciativa vuelve a in-progress y el loop la evaluará de nuevo\n", id)
 }
 
@@ -1040,6 +1070,12 @@ func mergeRecordState(m *manifest.Manifest, recDir string, prev *initiative.Init
 	}
 	if err := prev.SpecCommittedAt(m.Root, "HEAD"); err != nil {
 		fmt.Fprintf(os.Stderr, "! %s: la especificación local no está commiteada, se ignora el registro del artefacto: %v\n", prev.ID, err)
+		return false, nil
+	}
+	// Only a clean initiative directory receives the record: then everything committed
+	// afterwards under it was written from the authenticated record, never a local edit.
+	if err := initiativeDirClean(m, prev); err != nil {
+		fmt.Fprintf(os.Stderr, "! %s: %v, se ignora el registro del artefacto\n", prev.ID, err)
 		return false, nil
 	}
 	art, err := initiative.LoadAt(m, recDir, prev.ID)

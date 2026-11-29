@@ -103,7 +103,30 @@ func (e *env) ws(stdin string, args ...string) (int, string) {
 	defer os.Chdir(wd)
 	var out bytes.Buffer
 	code := runMain(args, strings.NewReader(stdin), &out, &out)
+	if code == 0 && len(args) > 0 && args[0] == "ship" && hasArg(args, "--export") {
+		e.freshPublishCheckout()
+	}
 	return code, out.String()
+}
+
+func hasArg(args []string, a string) bool {
+	for _, x := range args {
+		if x == a {
+			return true
+		}
+	}
+	return false
+}
+
+// freshPublishCheckout simulates the isolated publish job: it checks out the meta-repo as
+// committed, so what the evaluate job left uncommitted under initiatives/ only reaches it
+// through the exported artifact.
+func (e *env) freshPublishCheckout() {
+	if _, err := os.Stat(filepath.Join(e.dir, ".git")); err != nil {
+		return
+	}
+	_, _ = exec.Command("git", "-C", e.dir, "checkout", "-q", "--", "initiatives").CombinedOutput()
+	_, _ = exec.Command("git", "-C", e.dir, "clean", "-fdq", "--", "initiatives").CombinedOutput()
 }
 
 func (e *env) wsOK(args ...string) string {

@@ -187,8 +187,8 @@ func TestShipExportAndIsolatedPublish(t *testing.T) {
 		}
 	}
 	m, _ := manifest.Load(e.dir)
-	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusApproved {
-		t.Fatalf("status should be approved, got %s", in.Status)
+	if in, err := initiative.LoadAt(m, filepath.Join(exp, id, "initiative"), id); err != nil || in.Status != initiative.StatusApproved {
+		t.Fatalf("exported record should be approved, got %v %v", in, err)
 	}
 
 	// the publish job has no project checkouts at all: only the meta-repo and the approval
@@ -219,6 +219,7 @@ func TestShipExportAndIsolatedPublish(t *testing.T) {
 	raw, _ := os.ReadFile(ap)
 	bad := strings.Replace(string(raw), libSHA, strings.Repeat("0", 40), 1)
 	must(t, os.WriteFile(ap, []byte(bad), 0o644))
+	reopenInitiative(t, e, id) // the first publication shipped it; a shipped one is refused before the bundle check
 	contains(t, e.wsFail("publish", exp2), "el bundle apunta a")
 }
 
@@ -731,8 +732,8 @@ func TestFailedPublishReopensTheInitiative(t *testing.T) {
 	exp := filepath.Join(e.root, "approved")
 	e.wsOK("ship", id, "--export", exp)
 	m, _ := manifest.Load(e.dir)
-	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusApproved {
-		t.Fatalf("precondition: approved, got %s", in.Status)
+	if in, err := initiative.LoadAt(m, filepath.Join(exp, id, "initiative"), id); err != nil || in.Status != initiative.StatusApproved {
+		t.Fatalf("precondition: exported record approved, got %v %v", in, err)
 	}
 	other := filepath.Join(e.root, "other")
 	e.git(e.root, "clone", "-q", libRemote, other)
@@ -740,7 +741,11 @@ func TestFailedPublishReopensTheInitiative(t *testing.T) {
 	e.git(other, "add", "-A")
 	e.git(other, "commit", "-qm", "base moved")
 	e.git(other, "push", "-q", "origin", "main")
-	contains(t, e.wsFail("publish", exp), "no desciende de la rama base")
+	pout := e.wsFail("publish", exp)
+	contains(t, pout, "no desciende de la rama base")
+	if st := e.git(e.dir, "status", "--short", "--", "initiatives"); st != "" {
+		t.Fatalf("the reopened state must be committed, not left dirty: %s", st)
+	}
 	m, _ = manifest.Load(e.dir)
 	if in, _ := initiative.Load(m, id); in.Status != initiative.StatusInProgress {
 		t.Fatalf("a failed publish must return the initiative to in-progress, got %s", in.Status)
@@ -1272,6 +1277,7 @@ func reopenInitiative(t *testing.T, e *env, id string) {
 	raw, err := os.ReadFile(p)
 	must(t, err)
 	must(t, os.WriteFile(p, []byte(regexp.MustCompile(`(?m)^status:.*$`).ReplaceAllString(string(raw), "status: in-progress")), 0o644))
+	e.commitMeta("reopen " + id)
 }
 
 // resignApproval recomputes the record digest of an exported approval and signs it with key,
@@ -1352,5 +1358,73 @@ func TestPublishDoesNotCommitLocalSpecEditsNorImportOnAuthFailure(t *testing.T) 
 	contains(t, out, "no se pudieron autenticar")
 	if e.git(e.dir, "rev-parse", "HEAD") != head {
 		t.Fatal("an artifact with a failed approval left a commit in the meta-repo")
+	}
+}
+
+// The whole artifact is authenticated before any record is imported: a tampered signed
+// per-approval record or an unreadable approval stops the import of the signed _initiatives
+// records too, and the meta-repo HEAD does not move.
+func TestAnyUnauthenticatedApprovalBlocksTheRecordImport(t *testing.T) {
+	cases := map[string]func(t *testing.T, exp, id string){
+		"record digest": func(t *testing.T, exp, id string) {
+			must(t, os.WriteFile(filepath.Join(exp, id, "initiative", "extra.txt"), []byte("x"), 0o644))
+		},
+		"unreadable approval": func(t *testing.T, exp, id string) {
+			ap := filepath.Join(exp, id, "approval.json")
+			must(t, os.Remove(ap))
+			must(t, os.Mkdir(ap, 0o755)) // exists but cannot be read as a file
+		},
+		"malformed approval": func(t *testing.T, exp, id string) {
+			must(t, os.WriteFile(filepath.Join(exp, id, "approval.json"), []byte("{"), 0o644))
+		},
+	}
+	for name, tamper := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("WS_APPROVAL_KEY", "k-whole")
+			e, id := crossEnv(t)
+			e.commitMeta("committed")
+			exp := filepath.Join(e.root, "approved")
+			e.wsOK("ship", id, "--export", exp)
+			m, err := manifest.Load(e.dir)
+			must(t, err)
+			ev := filepath.Join(e.dir, "initiatives", id, "evidence")
+			must(t, os.MkdirAll(ev, 0o755))
+			must(t, os.WriteFile(filepath.Join(ev, "planted.txt"), []byte("p"), 0o644))
+			must(t, gate.ExportRecords(m, exp)) // signed records carrying planted evidence
+			must(t, os.Remove(filepath.Join(ev, "planted.txt")))
+			head := e.git(e.dir, "rev-parse", "HEAD")
+			tamper(t, exp, id)
+			_, out := e.ws("", "publish", exp)
+			contains(t, out, "no se pudieron autenticar")
+			if e.git(e.dir, "rev-parse", "HEAD") != head {
+				t.Fatalf("an artifact with an unauthenticated approval moved the meta-repo:\n%s", e.git(e.dir, "log", "--stat", "-2"))
+			}
+			if _, err := os.Stat(filepath.Join(ev, "planted.txt")); err == nil {
+				t.Fatal("records were imported from an artifact that failed authentication")
+			}
+			if strings.Contains(ghLog(e), "pr create") {
+				t.Fatalf("published from a tampered approval:\n%s", ghLog(e))
+			}
+		})
+	}
+}
+
+// A local, uncommitted edit inside the initiative directory is never swept into the import
+// commit: the record is not applied over a dirty directory.
+func TestImportDoesNotCommitLocalEditsInTheInitiativeDir(t *testing.T) {
+	t.Setenv("WS_APPROVAL_KEY", "k-dirty")
+	e, id := crossEnv(t)
+	e.commitMeta("committed")
+	exp := filepath.Join(e.root, "approved")
+	e.wsOK("ship", id, "--export", exp)
+	m, err := manifest.Load(e.dir)
+	must(t, err)
+	must(t, gate.ExportRecords(m, exp))
+	wip := filepath.Join(e.dir, "initiatives", id, "evidence", "local-wip.txt")
+	must(t, os.MkdirAll(filepath.Dir(wip), 0o755))
+	must(t, os.WriteFile(wip, []byte("mine"), 0o644))
+	_, _ = e.ws("", "publish", exp)
+	if out := e.git(e.dir, "log", "--all", "--name-only", "--format="); strings.Contains(out, "local-wip.txt") {
+		t.Fatalf("a local edit was committed by publish:\n%s", out)
 	}
 }
